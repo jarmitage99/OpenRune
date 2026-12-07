@@ -904,7 +904,7 @@ namespace rune {
             }
         }
 
-        void skin(const USkelModel& model, const SkelMesh& mesh, const SkelPose& pose, bool mirrored, bool blend, std::vector<Vector>& out)
+        void skin(const USkelModel& model, const SkelMesh& mesh, const SkelPose& pose, bool mirrored, std::vector<Vector>& out)
         {
             Vector flip { 1, 1, mirrored ? -1.0f : 1.0f };
             out.resize(mesh.verts.size());
@@ -914,7 +914,7 @@ namespace rune {
                 size_t first = static_cast<size_t>(std::clamp(vertex.joint1, 0, static_cast<int32_t>(count) - 1));
                 size_t second = static_cast<size_t>(std::clamp(vertex.joint2, 0, static_cast<int32_t>(count) - 1));
                 Vector a = transformPoint(pose.joints[first], vertex.point * flip);
-                if (!blend || vertex.weight1 == 1.0f) {
+                if (vertex.weight1 == 1.0f) {
                     out[i] = a;
                     continue;
                 }

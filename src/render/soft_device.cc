@@ -616,11 +616,6 @@ namespace rune {
         return false;
     }
 
-    bool SoftRenderDevice::lightsTranslucencyInOnePass()
-    {
-        return true;
-    }
-
     void SoftRenderDevice::bindGammaTarget(int, int)
     {
     }

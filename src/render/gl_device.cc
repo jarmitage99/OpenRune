@@ -21,11 +21,6 @@ namespace rune {
         return boundFramebuffer == 0;
     }
 
-    bool GLRenderDevice::lightsTranslucencyInOnePass()
-    {
-        return false;
-    }
-
     bool GLRenderDevice::drawsCoronas()
     {
         return true;

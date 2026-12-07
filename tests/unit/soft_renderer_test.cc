@@ -216,7 +216,6 @@ TEST_CASE("the software device follows SoftDrv in drawing no decals, coronas or 
     rune::SoftRenderDevice device;
     CHECK_FALSE(device.drawsDecals());
     CHECK_FALSE(device.drawsCoronas());
-    CHECK(device.lightsTranslucencyInOnePass());
     prepare(device);
     std::vector<rune::GLVertex> fogged = square(0, 0.5f, 0.5f, 0.5f);
     for (rune::GLVertex& vertex : fogged) {

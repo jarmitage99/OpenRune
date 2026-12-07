@@ -451,7 +451,7 @@ namespace {
         REQUIRE(rune::actor::SkelMesh(ragnar) == 13);
         const auto& mesh = model->meshes[13];
         std::vector<rune::Vector> vertices;
-        rune::skeletal::skin(*model, mesh, pose, false, true, vertices);
+        rune::skeletal::skin(*model, mesh, pose, false, vertices);
         REQUIRE(vertices.size() > 344);
         const auto& head = pose.joints[static_cast<size_t>(jointIndex(*model, "Head"))];
         return head.yAxis.normal().dot(vertices[344] - vertices[319]);

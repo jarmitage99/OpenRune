@@ -120,8 +120,8 @@ foreach(tgt ${RUNE_TARGETS})
   target_compile_options(${tgt} PRIVATE ${RUNE_WARNINGS})
 
   if(SANITIZER_FLAGS)
-    target_compile_options(${tgt} PRIVATE ${SANITIZER_FLAGS} -fno-omit-frame-pointer -g)
-    target_link_options(${tgt} PRIVATE ${SANITIZER_FLAGS})
+    target_compile_options(${tgt} PUBLIC ${SANITIZER_FLAGS} -fno-omit-frame-pointer -g)
+    target_link_options(${tgt} PUBLIC ${SANITIZER_FLAGS})
   endif()
 
   target_compile_options(${tgt} PRIVATE

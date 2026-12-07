@@ -212,7 +212,7 @@ namespace rune {
             float ul = vm::get<float>(stack);
             float vl = vm::get<float>(stack);
             UTexture* tex = cast<UTexture>(vm::get<UObject*>(stack));
-            bool masked = vm::get<bool>(stack);
+            bool masked = vm::getBool(stack);
             vm::finish(stack);
             if (!tex) {
                 vm::warn(stack, "DrawTile: Missing Texture");

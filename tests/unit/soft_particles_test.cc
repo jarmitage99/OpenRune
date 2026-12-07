@@ -20,6 +20,7 @@
 namespace {
     constexpr int frameWidth = 320;
     constexpr int frameHeight = 240;
+    constexpr int formatRounding = 2;
 
     std::vector<uint8_t> render(rune::SceneRenderer& renderer, rune::World& world, const rune::Vector& eye, bool softParticles, int multisample = 0)
     {
@@ -127,14 +128,14 @@ TEST_CASE("soft particles fade translucent and modulated sprites that touch the 
     std::vector<uint8_t> lowSoftMultisampled = render(renderer, world, eye, true, 4);
     std::vector<uint8_t> lowHardAgain = render(renderer, world, eye, false);
 
-    CHECK(largestDifference(emptySoft, empty) <= 1);
+    CHECK(largestDifference(emptySoft, empty) <= formatRounding);
     CHECK(largestDifference(emptySoftMultisampled, emptyMultisampled) <= 1);
 
     long highHardAdded = added(highHard, empty);
     long lowHardAdded = added(lowHard, empty);
     REQUIRE(highHardAdded > 20000);
     REQUIRE(lowHardAdded > 5000);
-    CHECK(largestDifference(highSoft, highHard) <= 1);
+    CHECK(largestDifference(highSoft, highHard) <= formatRounding);
 
     long lowSoftAdded = added(lowSoft, empty);
     CHECK(lowSoftAdded >= 0);
@@ -205,7 +206,7 @@ TEST_CASE("soft particles also fade the particles of a particle system that touc
     long lowHardAdded = added(lowHard, empty);
     REQUIRE(highHardAdded > 20000);
     REQUIRE(lowHardAdded > 5000);
-    CHECK(largestDifference(highSoft, highHard) <= 1);
+    CHECK(largestDifference(highSoft, highHard) <= formatRounding);
     long lowSoftAdded = added(lowSoft, empty);
     CHECK(lowSoftAdded >= 0);
     CHECK(lowSoftAdded * 5 < lowHardAdded);

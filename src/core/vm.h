@@ -7,6 +7,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace rune {
@@ -77,6 +78,7 @@ namespace rune {
         template <typename T>
         T get(Frame& stack)
         {
+            static_assert(!std::is_same_v<T, bool>, "script bools are 32-bit: use vm::getBool");
             T value {};
             stack.step(stack.object, &value);
             return value;
@@ -85,6 +87,7 @@ namespace rune {
         template <typename T>
         T getOpt(Frame& stack, T fallback)
         {
+            static_assert(!std::is_same_v<T, bool>, "script bools are 32-bit: use vm::getBoolOpt");
             T value = fallback;
             if (*stack.code == EX_EndFunctionParms) {
                 return value;

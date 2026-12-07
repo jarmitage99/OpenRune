@@ -127,7 +127,7 @@ namespace rune {
         void setJointDelta(UObject* actor, int32_t joint, const Rotator& delta);
         Vector transformPoint(const Coords& coords, const Vector& point);
         Rotator coordsRotation(const Coords& coords);
-        void skin(const USkelModel& model, const SkelMesh& mesh, const SkelPose& pose, bool mirrored, bool blend, std::vector<Vector>& out);
+        void skin(const USkelModel& model, const SkelMesh& mesh, const SkelPose& pose, bool mirrored, std::vector<Vector>& out);
         float lodCurve(UObject* actor, const Vector& viewLocation);
         int32_t lodApproximation(const SkelMesh& mesh, float curve);
         int32_t decimationLevel(UObject* actor, const SkelMesh& mesh, float curve, int32_t skelApproximation, float lodPercentage, bool wire);

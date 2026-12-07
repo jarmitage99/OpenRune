@@ -108,7 +108,6 @@ namespace rune {
         SoftRenderDevice();
 
         bool drawingToWindow() override;
-        bool lightsTranslucencyInOnePass() override;
         bool drawsCoronas() override;
         bool drawsDecals() override;
         bool blendsAlpha() override;

@@ -1566,17 +1566,7 @@ namespace rune {
         if (sheet) {
             device->setPolygonOffset(true, -2.0f, -2.0f);
         }
-        if ((batch.polyFlags & PF_Translucent) && batch.lightmapPage >= 0 && renderMode != RenderMode::Unlit && !device->lightsTranslucencyInOnePass()) {
-            applyBlend(batch.polyFlags, 0);
-            device->drawStaticRanges(geometry, firsts, counts, ranges);
-            device->setBlend(BlendMode::Modulated);
-            device->setFlags(extra);
-            device->setTint(0.5f, 0.5f, 0.5f, 1);
-            device->drawStaticRanges(geometry, firsts, counts, ranges);
-            device->setTint(1, 1, 1, 1);
-        } else {
-            device->drawStaticRanges(geometry, firsts, counts, ranges);
-        }
+        device->drawStaticRanges(geometry, firsts, counts, ranges);
         device->setScale(1, 1);
         if (renderMode == RenderMode::Textured) {
             drawFog(batch, view, onlyNode);
@@ -2660,7 +2650,7 @@ namespace rune {
                 device->setBlend(BlendMode::Alpha);
                 device->setDepthWrite(false);
             }
-            device->setCulling(false);
+            device->setCulling(extra.cull);
             device->bindTexture(renderMode == RenderMode::LightingOnly ? device->whiteTexture() : texture);
             device->draw(vertices, Primitive::Triangles);
             if (alphaBlend) {
@@ -2681,27 +2671,8 @@ namespace rune {
         }
         device->bindLightmap(extra.lightmap);
         device->bindTexture(renderMode == RenderMode::LightingOnly ? device->whiteTexture() : texture);
-        if ((flags & PF_Translucent) && !device->lightsTranslucencyInOnePass()) {
-            applyBlend(flags, 0);
-            if (extra.cull) {
-                device->setCulling(true);
-            } else {
-                device->setCulling(false);
-            }
-            device->draw(vertices, Primitive::Triangles);
-            device->setBlend(BlendMode::Modulated);
-            device->setFlags(shaderFlags);
-            device->setTint(0.5f, 0.5f, 0.5f, 1);
-            device->draw(vertices, Primitive::Triangles);
-            device->setTint(1, 1, 1, 1);
-            return;
-        }
         applyBlend(flags, shaderFlags);
-        if (extra.cull) {
-            device->setCulling(true);
-        } else {
-            device->setCulling(false);
-        }
+        device->setCulling(extra.cull);
         device->draw(vertices, Primitive::Triangles);
     }
 
@@ -2915,7 +2886,7 @@ namespace rune {
         MeshDrawCache& cache = meshDrawCaches[{ actor, nullptr, actor }];
         std::vector<Vector>& world = cache.world;
         bool mirrored = actor::bMirrored(actor) != 0;
-        skeletal::skin(*model, mesh, *pose, mirrored, curve < 0.1f, world);
+        skeletal::skin(*model, mesh, *pose, mirrored, world);
         bool wire = objects::editorMode();
         const SkelDecimation& decimation = skeletal::decimate(mesh, skeletal::decimationLevel(actor, mesh, curve, skelApproximation, options.lodPercentage, wire));
         std::vector<MeshTriangle>& triangles = scratchLodTriangles;
@@ -3006,7 +2977,7 @@ namespace rune {
             UTexture* texture = device->animated(skins[i]);
             if (texture) {
                 slotInfo[i] = device->texture(texture);
-                slotFlags[i] = textureFlags(texture) & (PF_Masked | PF_Unlit);
+                slotFlags[i] = textureFlags(texture) & (PF_Masked | PF_Unlit | PF_TwoSided);
             }
         }
 
@@ -3061,7 +3032,7 @@ namespace rune {
         }
 
         std::vector<size_t>& slotGroups = scratchSlotGroups;
-        slotGroups.assign(skins.size() * 6, 0);
+        slotGroups.assign(skins.size() * 12, 0);
         std::vector<Vector>& lit = scratchLit;
         std::vector<uint8_t>& litDone = scratchLitDone;
         lit.resize(meshWorld.size());
@@ -3110,14 +3081,15 @@ namespace rune {
             bool translucent = isTranslucentFlags(flags) || (flags & PF_AlphaBlend);
             bool unlit = unlitActor || (flags & PF_Unlit);
             uint32_t mode = (flags & PF_Translucent) ? 1u : ((flags & PF_Modulated) ? 2u : ((flags & PF_Masked) ? 3u : ((flags & PF_AlphaBlend) ? ((flags & PF_TwoSided) ? 5u : 4u) : 0u)));
-            size_t& groupNumber = slotGroups[slot * 6 + mode];
+            bool cull = !(flags & PF_TwoSided);
+            size_t& groupNumber = slotGroups[slot * 12 + mode * 2 + (cull ? 1u : 0u)];
             if (!groupNumber) {
                 EmittedGroup group;
-                group.key = (static_cast<uint64_t>(info->id) << 8) | mode;
+                group.key = (static_cast<uint64_t>(info->id) << 8) | (cull ? 0x10u : 0u) | mode;
                 group.flags = flags & (PF_Translucent | PF_Modulated | PF_Masked | PF_AlphaBlend);
                 group.texture = info->id;
                 group.translucent = translucent;
-                group.cull = mode == 4;
+                group.cull = cull;
                 cache.groups.push_back(std::move(group));
                 groupNumber = cache.groups.size();
             }
@@ -3912,7 +3884,7 @@ namespace rune {
             }
         }
         bool mirrored = actor::bMirrored(actor) != 0;
-        skeletal::skin(*model, mesh, *pose, mirrored, skeletal::lodCurve(actor, view.location) < 0.1f, shadowWorld);
+        skeletal::skin(*model, mesh, *pose, mirrored, shadowWorld);
         for (const std::array<uint16_t, 3>& tri : triangles) {
             if (tri[0] >= shadowWorld.size() || tri[1] >= shadowWorld.size() || tri[2] >= shadowWorld.size()) {
                 continue;

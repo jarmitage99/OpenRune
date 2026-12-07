@@ -100,7 +100,6 @@ namespace rune {
         virtual ~RenderDevice() = default;
 
         virtual bool drawingToWindow() = 0;
-        virtual bool lightsTranslucencyInOnePass() = 0;
         virtual bool drawsCoronas() = 0;
         virtual bool drawsDecals() = 0;
         virtual bool blendsAlpha() = 0;

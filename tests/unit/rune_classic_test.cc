@@ -619,8 +619,8 @@ TEST_CASE("a mirrored skeletal actor is the left-right reflection of the unmirro
     const rune::SkelMesh& mesh = model->meshes[0];
     std::vector<rune::Vector> plainSkin;
     std::vector<rune::Vector> mirroredSkin;
-    rune::skeletal::skin(*model, mesh, plain, false, true, plainSkin);
-    rune::skeletal::skin(*model, mesh, mirrored, true, true, mirroredSkin);
+    rune::skeletal::skin(*model, mesh, plain, false, plainSkin);
+    rune::skeletal::skin(*model, mesh, mirrored, true, mirroredSkin);
     REQUIRE(plainSkin.size() == 659);
     REQUIRE(mirroredSkin.size() == 659);
     int off = 0;
@@ -631,6 +631,70 @@ TEST_CASE("a mirrored skeletal actor is the left-right reflection of the unmirro
     }
     CHECK(off == 0);
     closeMap(world, "RagnarVillage2");
+}
+
+namespace {
+    struct CullCountingDevice : rune::SoftRenderDevice {
+        bool culling = false;
+        size_t culled = 0;
+        size_t twoSided = 0;
+
+        void setCulling(bool enabled) override
+        {
+            culling = enabled;
+            SoftRenderDevice::setCulling(enabled);
+        }
+
+        void draw(const std::vector<rune::GLVertex>& vertices, rune::Primitive primitive) override
+        {
+            if (primitive == rune::Primitive::Triangles) {
+                (culling ? culled : twoSided) += vertices.size() / 3;
+            }
+            SoftRenderDevice::draw(vertices, primitive);
+        }
+    };
+}
+
+TEST_CASE("one sided mesh triangles are back face culled so the two layers of the tarp do not fight", "[data]")
+{
+    auto world = openMap("DM-ChAoS");
+    rune::UObject* tarp = nullptr;
+    for (rune::UObject* a : world->actors) {
+        if (a && !a->destroyed && a->isA(rune::Name("Tarp"))) {
+            tarp = a;
+            break;
+        }
+    }
+    REQUIRE(tarp != nullptr);
+    rune::Vector center = rune::actor::Location(tarp);
+    rune::Vector eye = center + rune::Vector { 40, 0, 120 };
+    rune::Rotator rotation = rune::vectorRotation(center - eye);
+    auto render = [&](size_t& culled, size_t& twoSided) {
+        auto device = std::make_unique<CullCountingDevice>();
+        CullCountingDevice* counter = device.get();
+        rune::SceneRenderer renderer(std::move(device));
+        renderer.setTime(world->timeSeconds);
+        renderer.beginFrame(160, 120);
+        renderer.drawScene(world->level, world->actors, eye, rotation, 90, nullptr);
+        counter->culled = 0;
+        counter->twoSided = 0;
+        renderer.beginFrame(160, 120);
+        renderer.drawScene(world->level, world->actors, eye, rotation, 90, nullptr);
+        culled = counter->culled;
+        twoSided = counter->twoSided;
+    };
+    size_t culledWith = 0;
+    size_t twoSidedWith = 0;
+    render(culledWith, twoSidedWith);
+    rune::actor::bHidden(tarp) = 1;
+    size_t culledWithout = 0;
+    size_t twoSidedWithout = 0;
+    render(culledWithout, twoSidedWithout);
+    rune::actor::bHidden(tarp) = 0;
+
+    CHECK(culledWith >= culledWithout + 70);
+    CHECK(twoSidedWith == twoSidedWithout);
+    closeMap(world, "DM-ChAoS");
 }
 
 namespace {
@@ -1731,9 +1795,9 @@ TEST_CASE("unlit skeletal meshes blend ColorAdjust at six tenths into the glow",
     rune::objects::flushLoads();
     REQUIRE(cls != nullptr);
     rune::Vector forward = rune::rotationAxes(view.rotation).xAxis;
-    rune::UObject* bucket = view.world->spawn(cls, nullptr, rune::Name(), view.location + forward * 40.0f, {}, nullptr, true);
+    rune::UObject* bucket = view.world->spawn(cls, nullptr, rune::Name(), view.location + forward * 120.0f, {}, nullptr, true);
     REQUIRE(bucket != nullptr);
-    rune::actor::Location(bucket) = view.location + forward * 40.0f;
+    rune::actor::Location(bucket) = view.location + forward * 120.0f;
     rune::actor::Physics(bucket) = rune::PHYS_None;
     rune::actor::bUnlit(bucket) = 1;
     rune::actor::ScaleGlow(bucket) = 2.0f;
@@ -1787,9 +1851,9 @@ TEST_CASE("skeletal meshes are never environment mapped", "[data]")
     rune::objects::flushLoads();
     REQUIRE(cls != nullptr);
     rune::Vector forward = rune::rotationAxes(view.rotation).xAxis;
-    rune::UObject* bucket = view.world->spawn(cls, nullptr, rune::Name(), view.location + forward * 40.0f, {}, nullptr, true);
+    rune::UObject* bucket = view.world->spawn(cls, nullptr, rune::Name(), view.location + forward * 120.0f, {}, nullptr, true);
     REQUIRE(bucket != nullptr);
-    rune::actor::Location(bucket) = view.location + forward * 40.0f;
+    rune::actor::Location(bucket) = view.location + forward * 120.0f;
     rune::actor::Physics(bucket) = rune::PHYS_None;
     rune::actor::DrawScale(bucket) = 3.0f;
     std::vector<uint8_t> plain = view.frame();

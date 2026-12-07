@@ -17,7 +17,6 @@ namespace rune {
         GLRenderDevice& operator=(const GLRenderDevice&) = delete;
 
         bool drawingToWindow() override;
-        bool lightsTranslucencyInOnePass() override;
         bool drawsCoronas() override;
         bool drawsDecals() override;
         bool blendsAlpha() override;

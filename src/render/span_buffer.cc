@@ -91,6 +91,22 @@ namespace rune {
         }
         int32_t first = std::max(static_cast<int32_t>(std::floor(top)) - 1, 0);
         int32_t last = std::min(static_cast<int32_t>(std::ceil(bottom)) + 1, static_cast<int32_t>(rows.size()));
+        edges.resize(static_cast<size_t>(count));
+        for (int32_t i = 0, j = count - 1; i < count; j = i++) {
+            const ScreenPoint& a = points[j];
+            const ScreenPoint& b = points[i];
+            Edge& edge = edges[static_cast<size_t>(i)];
+            edge.low = std::min(a.y, b.y);
+            edge.high = std::max(a.y, b.y);
+            if (edge.high == edge.low) {
+                edge.minX = std::min(a.x, b.x);
+                edge.maxX = std::max(a.x, b.x);
+            } else {
+                edge.x = a.x;
+                edge.y = a.y;
+                edge.slope = (b.x - a.x) / (b.y - a.y);
+            }
+        }
         bool found = false;
         for (int32_t y = first; y < last; y++) {
             const std::vector<Interval>& row = rows[static_cast<size_t>(y)];
@@ -101,22 +117,17 @@ namespace rune {
             float high = std::clamp(static_cast<float>(y + 1), top, bottom);
             float left = std::numeric_limits<float>::max();
             float right = std::numeric_limits<float>::lowest();
-            for (int32_t i = 0, j = count - 1; i < count; j = i++) {
-                const ScreenPoint& a = points[j];
-                const ScreenPoint& b = points[i];
-                float edgeLow = std::min(a.y, b.y);
-                float edgeHigh = std::max(a.y, b.y);
-                if (edgeHigh < low || edgeLow > high) {
+            for (const Edge& edge : edges) {
+                if (edge.high < low || edge.low > high) {
                     continue;
                 }
-                if (edgeHigh == edgeLow) {
-                    left = std::min({ left, a.x, b.x });
-                    right = std::max({ right, a.x, b.x });
+                if (edge.high == edge.low) {
+                    left = std::min(left, edge.minX);
+                    right = std::max(right, edge.maxX);
                     continue;
                 }
-                float slope = (b.x - a.x) / (b.y - a.y);
-                float start = a.x + (std::max(low, edgeLow) - a.y) * slope;
-                float end = a.x + (std::min(high, edgeHigh) - a.y) * slope;
+                float start = edge.x + (std::max(low, edge.low) - edge.y) * edge.slope;
+                float end = edge.x + (std::min(high, edge.high) - edge.y) * edge.slope;
                 left = std::min({ left, start, end });
                 right = std::max({ right, start, end });
             }
@@ -152,6 +163,17 @@ namespace rune {
         }
         int32_t first = std::max(static_cast<int32_t>(std::ceil(top - 0.5f)), 0);
         int32_t last = std::min(static_cast<int32_t>(std::ceil(bottom - 0.5f)), static_cast<int32_t>(rows.size()));
+        edges.resize(static_cast<size_t>(count));
+        for (int32_t i = 0, j = count - 1; i < count; j = i++) {
+            const ScreenPoint& lower = points[j].y <= points[i].y ? points[j] : points[i];
+            const ScreenPoint& upper = points[j].y <= points[i].y ? points[i] : points[j];
+            Edge& edge = edges[static_cast<size_t>(i)];
+            edge.low = lower.y;
+            edge.high = upper.y;
+            edge.x = lower.x;
+            edge.dx = upper.x - lower.x;
+            edge.dy = upper.y - lower.y;
+        }
         for (int32_t y = first; y < last; y++) {
             if (rows[static_cast<size_t>(y)].empty()) {
                 continue;
@@ -159,13 +181,11 @@ namespace rune {
             float center = static_cast<float>(y) + 0.5f;
             float left = std::numeric_limits<float>::max();
             float right = std::numeric_limits<float>::lowest();
-            for (int32_t i = 0, j = count - 1; i < count; j = i++) {
-                const ScreenPoint& lower = points[j].y <= points[i].y ? points[j] : points[i];
-                const ScreenPoint& upper = points[j].y <= points[i].y ? points[i] : points[j];
-                if (center < lower.y || center >= upper.y) {
+            for (const Edge& edge : edges) {
+                if (center < edge.low || center >= edge.high) {
                     continue;
                 }
-                float x = lower.x + (center - lower.y) * (upper.x - lower.x) / (upper.y - lower.y);
+                float x = edge.x + (center - edge.low) * edge.dx / edge.dy;
                 left = std::min(left, x);
                 right = std::max(right, x);
             }

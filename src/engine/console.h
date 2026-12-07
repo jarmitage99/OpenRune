@@ -25,8 +25,8 @@ namespace rune {
         extern std::function<std::string()> resolutionsHook;
         extern std::function<void(int, int)> setResHook;
         extern std::function<void()> toggleFullscreenHook;
-        extern std::function<std::string()> currentWindowModeHook;
-        extern std::function<bool(const std::string&)> setWindowModeHook;
+        extern std::function<void()> endFullscreenHook;
+        extern std::function<void()> reconnectHook;
         extern std::function<void()> screenshotHook;
         extern std::function<void()> paintProgressHook;
         extern std::function<void()> changeVideoHook;

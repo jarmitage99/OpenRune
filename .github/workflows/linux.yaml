@@ -26,7 +26,7 @@ jobs:
             build-essential cmake ninja-build ccache pkg-config \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
             libxss-dev libxkbcommon-dev libgl-dev libegl-dev libasound2-dev \
-            libpulse-dev libwayland-dev wayland-protocols libdecor-0-dev
+            libpulse-dev libwayland-dev wayland-protocols libdecor-0-dev libssl-dev
 
       - name: Setup ccache
         uses: actions/cache@v4
@@ -46,17 +46,52 @@ jobs:
 
       - name: Package
         run: |
-          mkdir -p dist/System
+          mkdir -p dist
           cp build/bin/rune build/bin/runeed build/bin/ucc dist/
-          cp build/bin/System/RuneExtra.u dist/System/
           ls -lh dist/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: rune-linux-ubuntu
-          path: dist/
+          path: dist/*
           if-no-files-found: error
+
+  sanitizers:
+    name: Linux (ASan + UBSan)
+    runs-on: ubuntu-latest
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      ASAN_OPTIONS: detect_leaks=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build ccache pkg-config \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxss-dev libxkbcommon-dev libgl-dev libegl-dev libasound2-dev \
+            libpulse-dev libwayland-dev wayland-protocols libdecor-0-dev libssl-dev
+
+      - name: Setup ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: sanitizers-ccache-${{ github.sha }}
+          restore-keys: sanitizers-ccache-
+
+      - name: Configure
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSANITIZER=asan -DSKIP_QA=ON
+
+      - name: Build
+        run: cmake --build build --parallel $(nproc) --target unit-tests
+
+      - name: Unit tests
+        run: build/bin/unit-tests "~[data]"
 
   fedora:
     name: Linux (Fedora)
@@ -72,7 +107,7 @@ jobs:
             libX11-devel libXext-devel libXrandr-devel libXcursor-devel libXi-devel \
             libXScrnSaver-devel libxkbcommon-devel mesa-libGL-devel mesa-libEGL-devel \
             alsa-lib-devel pulseaudio-libs-devel wayland-devel wayland-protocols-devel \
-            libdecor-devel git tar gzip
+            libdecor-devel openssl-devel git tar gzip
 
       - name: Checkout
         uses: actions/checkout@v4
@@ -95,14 +130,13 @@ jobs:
 
       - name: Package
         run: |
-          mkdir -p dist/System
+          mkdir -p dist
           cp build/bin/rune build/bin/runeed build/bin/ucc dist/
-          cp build/bin/System/RuneExtra.u dist/System/
           ls -lh dist/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: rune-linux-fedora
-          path: dist/
+          path: dist/*
           if-no-files-found: error

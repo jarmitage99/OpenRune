@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/canvas.h"
+#include "render/render_device.h"
 
 #include <cstdint>
 #include <string_view>
@@ -24,7 +25,11 @@ namespace rune {
         int multisample = 0;
         bool fxaa = false;
         bool smoothLightmaps = false;
+        bool highDetailTextures = false;
         float detailDistance = 380;
+        float textureRate = 0;
+        OcclusionQuality ambientOcclusion = OcclusionQuality::Off;
+        bool softParticles = false;
         float fogDistance = 1;
         float lodPercentage = 1;
         int playerShadows = 0;

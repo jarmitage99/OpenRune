@@ -13,6 +13,7 @@
 
 #include <catch_amalgamated.hpp>
 
+#include <atomic>
 #include <filesystem>
 #include <set>
 #include <string>
@@ -573,4 +574,102 @@ TEST_CASE("a map with a mover saves and reloads the mover brush with its nodes a
     CHECK(loaded->lightMaps.size() == 6);
     CHECK(loaded->zones[0].zoneActor == nullptr);
     rune::objects::unloadPackage(rune::Name("MoverSaved"));
+}
+
+TEST_CASE("undo history drops its oldest steps when it goes over the memory limit", "[data]")
+{
+    rune::engine::initialize(RUNE_GAME_DATA);
+    rune::UObject* package = rune::objects::packageObject(rune::Name("HistoryLimitTest"));
+    rune::ULevel* level = make<rune::ULevel>("Level", package);
+    rune::UObject* actor = rune::objects::newObject(rune::objects::findClass("Engine.Light"), package, rune::Name(), 0);
+    actor->loaded = true;
+    level->actors.push_back(actor);
+    rune::actor::Location(actor) = { 0.0f, 0.0f, 0.0f };
+    rune::EditorHistory history;
+    for (int step = 1; step <= 3; step++) {
+        history.begin(level, { actor }, "Move");
+        rune::actor::Location(actor) = { static_cast<float>(step), 0.0f, 0.0f };
+        history.commit();
+    }
+    size_t threeSteps = history.memoryUsage();
+    REQUIRE(threeSteps > 0);
+    history.setMemoryLimit(threeSteps - 1);
+    CHECK(history.undoCount() == 2);
+    CHECK(history.droppedCount() == 1);
+    REQUIRE(history.undo());
+    CHECK(rune::actor::Location(actor).x == 2.0f);
+    REQUIRE(history.undo());
+    CHECK(rune::actor::Location(actor).x == 1.0f);
+    CHECK_FALSE(history.undo());
+}
+
+TEST_CASE("an undo memory limit smaller than one step keeps the newest step", "[data]")
+{
+    rune::engine::initialize(RUNE_GAME_DATA);
+    rune::UObject* package = rune::objects::packageObject(rune::Name("HistoryTinyLimitTest"));
+    rune::ULevel* level = make<rune::ULevel>("Level", package);
+    rune::UObject* actor = rune::objects::newObject(rune::objects::findClass("Engine.Light"), package, rune::Name(), 0);
+    actor->loaded = true;
+    level->actors.push_back(actor);
+    rune::actor::Location(actor) = { 0.0f, 0.0f, 0.0f };
+    rune::EditorHistory history;
+    history.setMemoryLimit(1);
+    for (int step = 1; step <= 2; step++) {
+        history.begin(level, { actor }, "Move");
+        rune::actor::Location(actor) = { static_cast<float>(step), 0.0f, 0.0f };
+        history.commit();
+    }
+    CHECK(history.undoCount() == 1);
+    REQUIRE(history.undo());
+    CHECK(rune::actor::Location(actor).x == 1.0f);
+}
+
+TEST_CASE("reverting a pending step restores the level model and records nothing", "[data]")
+{
+    Room room = makeRoom("HistoryRevertTest", false);
+    rune::UModel& model = *room.level->model;
+    size_t nodes = model.nodes.size();
+    size_t surfs = model.surfs.size();
+    rune::EditorHistory history;
+    rune::UModel* builderModel = rune::cast<rune::UModel>(rune::actor::Brush(room.builder));
+    rune::csg::buildCube(*builderModel->polys, 64.0f, 64.0f, 64.0f, nullptr);
+    history.begin(room.level, { &model }, "Build");
+    rune::csg::addBrush(room.level, room.builder, rune::csg::CsgAdd);
+    REQUIRE(model.surfs.size() == surfs + 6);
+    history.revert();
+    CHECK(model.nodes.size() == nodes);
+    CHECK(model.surfs.size() == surfs);
+    CHECK_FALSE(history.recording());
+    CHECK(history.undoCount() == 0);
+}
+
+TEST_CASE("a cancelled lighting build stops before lighting anything", "[data]")
+{
+    Room room = makeRoom("LightCancelTest", false);
+    std::atomic<bool> stop { true };
+    rune::lightbuild::Stats cancelled = rune::lightbuild::rebuild(room.level, nullptr, &stop);
+    CHECK(cancelled.cancelled);
+    CHECK(cancelled.lights == 0);
+    CHECK(cancelled.surfaces == 0);
+    stop = false;
+    rune::lightbuild::Stats finished = rune::lightbuild::rebuild(room.level, nullptr, &stop);
+    CHECK_FALSE(finished.cancelled);
+    CHECK(finished.lights == 1);
+    CHECK(finished.surfaces == 6);
+}
+
+TEST_CASE("a cancelled geometry build skips the bsp phase", "[data]")
+{
+    Room room = makeRoom("GeometryCancelTest", false);
+    rune::UModel& model = *room.level->model;
+    uint32_t revision = model.revision;
+    std::atomic<bool> stop { true };
+    rune::csg::RebuildOptions options;
+    options.geometry = false;
+    options.cancel = &stop;
+    rune::csg::rebuild(room.level, options);
+    CHECK(model.revision == revision);
+    stop = false;
+    rune::csg::rebuild(room.level, options);
+    CHECK(model.revision == revision + 1);
 }

@@ -46,6 +46,8 @@ namespace rune {
         uint32_t height() const;
         bool decodable() const;
         std::vector<uint8_t> rgba(size_t mip) const;
+        bool hasHighDetail() const;
+        std::vector<uint8_t> highDetailRgba(size_t mip) const;
 
         std::vector<TextureMip> mips;
         std::vector<TextureMip> compressedMips;

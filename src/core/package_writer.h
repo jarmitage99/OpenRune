@@ -61,15 +61,15 @@ namespace rune {
             Name name;
         };
 
-        struct ExportRecord {
-            UObject* object = nullptr;
-            UObject* outer = nullptr;
-        };
-
         struct LazySkip {
             const Writer* writer = nullptr;
             size_t at = 0;
             size_t end = 0;
+        };
+
+        struct ExportRecord {
+            UObject* object = nullptr;
+            UObject* outer = nullptr;
         };
 
         int32_t importRef(UObject* object);

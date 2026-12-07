@@ -11,6 +11,7 @@
 #include <iomanip>
 #include <memory>
 #include <sstream>
+#include <system_error>
 #include <unordered_map>
 
 namespace rune {
@@ -67,6 +68,14 @@ namespace rune {
                 cls = owner;
             }
             return packageOf(cls) + "." + cls->name.str();
+        }
+
+        std::string objectSection(const UProperty* property, const UObject* object, const UClass* cls)
+        {
+            if ((object->cls->classFlags & CLASS_PerObjectConfig) && object != object->cls->defaultObject) {
+                return object->name.str();
+            }
+            return configSection(property, cls);
         }
 
         void applyProperty(UProperty* property, uint8_t* data, Ini& ini, const std::string& section)
@@ -155,7 +164,9 @@ namespace rune {
 
     bool Ini::save() const
     {
-        std::ofstream file(path, std::ios::binary);
+        std::filesystem::path temporary = path;
+        temporary += ".tmp";
+        std::ofstream file(temporary, std::ios::binary);
         if (!file) {
             return false;
         }
@@ -166,7 +177,14 @@ namespace rune {
             }
             file << "\r\n";
         }
-        return true;
+        file.close();
+        std::error_code error;
+        if (!file) {
+            std::filesystem::remove(temporary, error);
+            return false;
+        }
+        std::filesystem::rename(temporary, path, error);
+        return !error;
     }
 
     const Ini::Section* Ini::find(std::string_view name) const
@@ -289,6 +307,9 @@ namespace rune {
             if (const char* value = std::getenv("RUNE_GAME_DATA")) {
                 candidates.emplace_back(value);
             }
+            if (const char* value = std::getenv("APPIMAGE")) {
+                candidates.push_back(std::filesystem::path(value).parent_path() / "game-data");
+            }
             if (char* base = SDL_GetBasePath()) {
                 candidates.push_back(fromUtf8(base) / "game-data");
             }
@@ -306,14 +327,6 @@ namespace rune {
                 }
             }
             return fallback;
-        }
-
-        std::filesystem::path executableDirectory()
-        {
-            if (char* base = SDL_GetBasePath()) {
-                return fromUtf8(base);
-            }
-            return {};
         }
 
         std::filesystem::path userDirectory()
@@ -482,7 +495,7 @@ namespace rune {
             }
             for (UProperty* property : cls->properties) {
                 if (property->propertyFlags & (CPF_Config | CPF_GlobalConfig)) {
-                    applyProperty(property, object->data, *ini, configSection(property, cls));
+                    applyProperty(property, object->data, *ini, objectSection(property, object, cls));
                 }
             }
         }
@@ -536,7 +549,7 @@ namespace rune {
                 if (!(property->propertyFlags & (CPF_Config | CPF_GlobalConfig))) {
                     continue;
                 }
-                std::string section = configSection(property, cls);
+                std::string section = objectSection(property, object, cls);
                 if (property->arrayDim > 1) {
                     for (int32_t i = 0; i < property->arrayDim; i++) {
                         ini->set(section, property->name.str() + "[" + std::to_string(i) + "]", property->toText(object->data + property->offset + static_cast<size_t>(i) * property->elementSize()));

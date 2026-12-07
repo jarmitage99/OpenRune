@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Rune
+Comment=Open-source reimplementation of the Rune engine
+Exec=rune
+Icon=io.github.jarmitage99.Rune
+Categories=Game;ActionGame;

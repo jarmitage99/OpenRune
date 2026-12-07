@@ -3,6 +3,7 @@
 #include "engine/resources.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -13,6 +14,7 @@ namespace rune {
         void begin(ULevel* level, const std::vector<UObject*>& objects, const std::string& label);
         void commit();
         void cancel();
+        void revert();
         bool undo();
         bool redo();
         void clear();
@@ -21,6 +23,9 @@ namespace rune {
         bool recording() const;
         std::string nextUndo() const;
         std::string nextRedo() const;
+        void setMemoryLimit(size_t bytes);
+        size_t memoryUsage() const;
+        size_t droppedCount() const;
 
     private:
         struct NativeState {
@@ -61,6 +66,7 @@ namespace rune {
             std::vector<UObject*> actorsBefore;
             std::vector<UObject*> actorsAfter;
             std::vector<Snapshot> snapshots;
+            size_t bytes = 0;
         };
 
         static std::shared_ptr<uint8_t> capture(UObject* object);
@@ -68,9 +74,13 @@ namespace rune {
         static std::shared_ptr<NativeState> captureNative(UObject* object);
         static void restoreNative(UObject* object, const std::shared_ptr<NativeState>& state);
         void apply(const Transaction& transaction, bool forward);
+        static size_t transactionBytes(const Transaction& transaction);
+        void trim();
 
         std::vector<Transaction> done;
         std::vector<Transaction> undone;
         std::unique_ptr<Transaction> pending;
+        size_t memoryLimit = SIZE_MAX;
+        size_t dropped = 0;
     };
 }

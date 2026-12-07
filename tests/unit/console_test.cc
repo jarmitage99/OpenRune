@@ -1,11 +1,11 @@
 #include "core/config.h"
 #include "core/objects.h"
+#include "core/url.h"
 #include "core/vm.h"
 #include "engine/console.h"
 #include "engine/net.h"
 #include "engine/props_engine.h"
 #include "engine/world.h"
-#include "video_fixture.h"
 
 #include <catch_amalgamated.hpp>
 
@@ -193,33 +193,33 @@ TEST_CASE("console commands reach input aliases before script exec functions and
     rune::objects::unloadPackage(rune::Name("DwarfMap2"));
 }
 
-TEST_CASE("window mode commands report the active mode and reject invalid choices")
+TEST_CASE("EndFullscreen, reconnect and disconnect reach the game through their hooks")
 {
-    auto previousGet = rune::console::currentWindowModeHook;
-    auto previousSet = rune::console::setWindowModeHook;
-    VideoFixture fixture;
-    rune::console::currentWindowModeHook = [&]() { return std::string(rune::windowModeName(fixture.video.windowMode())); };
-    rune::console::setWindowModeHook = [&](const std::string& mode) {
-        rune::WindowMode requested = mode == "borderless" ? rune::WindowMode::Borderless : mode == "fullscreen" ? rune::WindowMode::Fullscreen
-                                                                                                                : rune::WindowMode::Windowed;
-        return fixture.video.setWindowMode(requested, 800, 600);
+    auto previousEnd = rune::console::endFullscreenHook;
+    auto previousReconnect = rune::console::reconnectHook;
+    auto previousOpen = rune::console::openMapHook;
+    int ended = 0;
+    int reconnected = 0;
+    std::string opened;
+    int32_t travel = -1;
+    rune::console::endFullscreenHook = [&]() {
+        ended++;
     };
-    CHECK(rune::console::execute(nullptr, "GetWindowMode") == "windowed");
-    CHECK(rune::console::execute(nullptr, "SetWindowMode BORDERLESS").empty());
-    CHECK(fixture.video.windowMode() == rune::WindowMode::Borderless);
-    CHECK(rune::console::execute(nullptr, "GetWindowMode") == "borderless");
-    CHECK(rune::console::execute(nullptr, "SetWindowMode fullscreen").empty());
-    CHECK(fixture.video.windowMode() == rune::WindowMode::Fullscreen);
-    CHECK(rune::console::execute(nullptr, "GetWindowMode") == "fullscreen");
-    CHECK(rune::console::execute(nullptr, "SetWindowMode windowed").empty());
-    CHECK(fixture.video.windowMode() == rune::WindowMode::Windowed);
-    CHECK(rune::console::execute(nullptr, "GetWindowMode") == "windowed");
-    CHECK(rune::console::execute(nullptr, "SetWindowMode invalid") == "Expected windowed, borderless or fullscreen");
-    CHECK(fixture.video.windowMode() == rune::WindowMode::Windowed);
-    rune::console::setWindowModeHook = [](const std::string&) { return false; };
-    CHECK(rune::console::execute(nullptr, "SetWindowMode borderless") == "Cannot change window mode");
-    CHECK(fixture.video.windowMode() == rune::WindowMode::Windowed);
-    CHECK(rune::console::execute(nullptr, "GetWindowMode") == "windowed");
-    rune::console::currentWindowModeHook = previousGet;
-    rune::console::setWindowModeHook = previousSet;
+    rune::console::reconnectHook = [&]() {
+        reconnected++;
+    };
+    rune::console::openMapHook = [&](const std::string& url, int32_t type) {
+        opened = url;
+        travel = type;
+    };
+    CHECK(rune::console::execute(nullptr, "EndFullscreen").empty());
+    CHECK(rune::console::execute(nullptr, "reconnect").empty());
+    CHECK(rune::console::execute(nullptr, "disconnect").empty());
+    CHECK(ended == 1);
+    CHECK(reconnected == 1);
+    CHECK_FALSE(opened.empty());
+    CHECK(travel == rune::TRAVEL_Absolute);
+    rune::console::endFullscreenHook = previousEnd;
+    rune::console::reconnectHook = previousReconnect;
+    rune::console::openMapHook = previousOpen;
 }

@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace rune {
@@ -17,6 +18,8 @@ namespace rune {
         Linker(Name name, std::unique_ptr<Package> file);
 
         UObject* object(int32_t ref);
+        void rebind(int32_t ref, UObject* object);
+        void forget(const std::unordered_set<UObject*>& doomed);
         Name name(int32_t index) const;
         UObject* readObject(Reader& reader);
         Name readName(Reader& reader);
@@ -46,6 +49,9 @@ namespace rune {
         const std::filesystem::path& gameRoot();
         Linker* loadPackage(Name packageName);
         Linker* loadPackageFile(Name packageName, const std::filesystem::path& path, bool savedGame);
+        Linker* loadPackageInto(UObject* outer, const std::filesystem::path& path);
+        void createExportsNamed(Name objectName);
+        void setPackageFile(Name packageName, const std::filesystem::path& path);
         Linker* findLinker(Name packageName);
         void unloadPackage(Name packageName);
         UObject* packageObject(Name packageName);
@@ -64,12 +70,21 @@ namespace rune {
         UClass* replacementClass(UClass* cls);
         UClass* intrinsicClass(Name className);
         bool isIntrinsic(const UObject* object);
+        bool isIntrinsicClassName(std::string_view className);
         UObject* findObject(std::string_view path, UClass* cls);
         UObject* loadObject(std::string_view path, UClass* cls);
         UObject* newObject(UClass* cls, UObject* outer, Name objectName, uint32_t flags);
         UClass* createSubclass(UClass* parent, Name className);
         UObject* createNative(UClass* cls);
         void destroyObject(UObject* object);
+        void releaseData(UObject* object);
+        void visitReferences(const std::vector<UProperty*>& properties, uint8_t* data, const std::function<void(UObject*&)>& visit);
+        void onCollect(std::function<void(const std::unordered_set<UObject*>&)> hook);
+        size_t collectPackage(Name packageName);
+        void trackScriptObject(UObject* object);
+        size_t trackedScriptObjects();
+        bool scriptObjectsDue(size_t minimum);
+        size_t collectScriptObjects();
         uint64_t destroyCount();
         Name uniqueName(UClass* cls);
         void readTaggedProperties(UStruct* structType, uint8_t* data, Reader& reader, Linker& linker);

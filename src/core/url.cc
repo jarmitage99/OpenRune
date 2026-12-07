@@ -2,6 +2,7 @@
 
 #include "engine/package.h"
 
+#include <string_view>
 #include <vector>
 
 namespace rune {
@@ -70,5 +71,14 @@ namespace rune {
             result += "?" + option;
         }
         return result;
+    }
+
+    std::string stripProtocol(const std::string& url)
+    {
+        constexpr std::string_view protocol = "unreal://";
+        if (url.size() >= protocol.size() && iequals(std::string_view(url).substr(0, protocol.size()), protocol)) {
+            return url.substr(protocol.size());
+        }
+        return url;
     }
 }

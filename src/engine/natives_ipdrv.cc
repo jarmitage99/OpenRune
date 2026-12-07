@@ -5,6 +5,7 @@
 #include "engine/world.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +27,10 @@ namespace rune {
         constexpr uint8_t StateConnectClosePending = 6;
         constexpr uint8_t StateListenClosing = 7;
 
+        constexpr uint32_t BroadcastAddress = 0xffffffffu;
+        constexpr double ReplyBurst = 16384.0;
+        constexpr double ReplyRate = 4096.0;
+
         struct IpAddr {
             int32_t addr = 0;
             int32_t port = 0;
@@ -41,6 +46,48 @@ namespace rune {
             bool resolveFailed = false;
             uint32_t resolvedIp = 0;
         };
+
+        struct Allowance {
+            double bytes = ReplyBurst;
+            double updated = 0;
+        };
+
+        std::unordered_map<uint32_t, Allowance> allowances;
+        double lastPrune = 0;
+
+        double now()
+        {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+
+        bool allowReply(uint32_t host, size_t size)
+        {
+            if (host == BroadcastAddress) {
+                return true;
+            }
+            double time = now();
+            auto [entry, added] = allowances.try_emplace(host, Allowance { ReplyBurst, time });
+            Allowance& allowance = entry->second;
+            allowance.bytes = std::min(ReplyBurst, allowance.bytes + (time - allowance.updated) * ReplyRate);
+            allowance.updated = time;
+            if (allowance.bytes < static_cast<double>(size)) {
+                return false;
+            }
+            allowance.bytes -= static_cast<double>(size);
+            return true;
+        }
+
+        void pruneAllowances()
+        {
+            double time = now();
+            if (time - lastPrune < 1.0) {
+                return;
+            }
+            lastPrune = time;
+            std::erase_if(allowances, [&](const auto& entry) {
+                return entry.second.bytes + (time - entry.second.updated) * ReplyRate >= ReplyBurst;
+            });
+        }
 
         std::unordered_map<UObject*, Link>& links()
         {
@@ -421,6 +468,9 @@ namespace rune {
             if (it == links().end() || !it->second.socket.valid()) {
                 return false;
             }
+            if (!allowReply(static_cast<uint32_t>(address.addr), data.size())) {
+                return false;
+            }
             return it->second.socket.sendTo(data.data(), data.size(), toAddress(address)) == static_cast<int64_t>(data.size());
         }
 
@@ -646,6 +696,7 @@ namespace rune {
         {
             static const Name nameResolved("Resolved");
             static const Name nameResolveFailed("ResolveFailed");
+            pruneAllowances();
             std::vector<UObject*> actors;
             for (auto& [actor, link] : links()) {
                 actors.push_back(actor);
@@ -695,6 +746,7 @@ namespace rune {
         void reset()
         {
             links().clear();
+            allowances.clear();
         }
     }
 

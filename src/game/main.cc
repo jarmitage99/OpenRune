@@ -6,32 +6,47 @@
 #include "engine/actor.h"
 #include "engine/canvas_hooks.h"
 #include "engine/console.h"
+#include "engine/icon.h"
 #include "engine/input.h"
 #include "engine/movie.h"
 #include "engine/net.h"
 #include "engine/resources.h"
 #include "engine/savegame.h"
+#include "engine/video_options.h"
 #include "engine/world.h"
 #include "game/video.h"
 #include "render/lighting.h"
 #include "render/scene_renderer.h"
+#ifdef RUNE_NETWORKING
+#include "net/gns_transport.h"
+#endif
 
 #include <SDL.h>
+
+#ifndef _WIN32
+#include <sys/select.h>
+#include <unistd.h>
+#endif
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #include <emscripten/html5.h>
+
+EM_JS(void, showPageError, (const char* text), { Module.showError(UTF8ToString(text)); });
 #endif
 
 #include <algorithm>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -165,6 +180,10 @@ namespace {
         int frames = -1;
         int width = 1280;
         int height = 720;
+        int port = 0;
+        bool dedicated = false;
+        bool headless = false;
+        bool control = false;
         bool sizeGiven = false;
         std::vector<std::string> commands;
         std::vector<std::pair<int, std::string>> actions;
@@ -186,6 +205,14 @@ namespace {
             } else if (arg == "--height" && i + 1 < argc) {
                 options.height = std::atoi(argv[++i]);
                 options.sizeGiven = true;
+            } else if (arg == "--port" && i + 1 < argc) {
+                options.port = std::atoi(argv[++i]);
+            } else if (arg == "--headless") {
+                options.headless = true;
+            } else if (arg == "--control") {
+                options.control = true;
+            } else if (arg == "--server" || arg == "-server") {
+                options.dedicated = true;
             } else if (arg == "--renderer" && i + 1 < argc) {
                 options.renderer = argv[++i];
             } else if (arg == "--exec" && i + 1 < argc) {
@@ -199,7 +226,7 @@ namespace {
             } else if (arg == "-alladmin") {
                 rune::World::allAdmin = true;
             } else {
-                options.map = arg;
+                options.map = rune::stripProtocol(arg);
             }
         }
         return options;
@@ -213,6 +240,259 @@ namespace {
         SDL_FreeSurface(surface);
     }
 
+    int listenPort(const Options& options, const std::string& url)
+    {
+        if (options.port > 0) {
+            return options.port;
+        }
+        std::string port = rune::urlOption(url, "port");
+        if (!port.empty()) {
+            return std::atoi(port.c_str());
+        }
+        return std::atoi(rune::config::system().get("URL", "Port").value_or(std::to_string(rune::net::DefaultPort)).c_str());
+    }
+
+    std::unique_ptr<rune::net::Transport> listenOn(int port)
+    {
+#ifdef RUNE_NETWORKING
+        return rune::net::listenTransport(port);
+#else
+        static_cast<void>(port);
+        return nullptr;
+#endif
+    }
+
+    std::unique_ptr<rune::net::Transport> connectTo(const std::string& address)
+    {
+#ifdef RUNE_NETWORKING
+        return rune::net::connectTransport(address);
+#else
+        static_cast<void>(address);
+        return nullptr;
+#endif
+    }
+
+    bool hasOption(const std::string& url, std::string_view key)
+    {
+        size_t mark = url.find('?');
+        while (mark != std::string::npos) {
+            size_t next = url.find('?', mark + 1);
+            std::string item = url.substr(mark + 1, next == std::string::npos ? std::string::npos : next - mark - 1);
+            if (rune::iequals(item.substr(0, item.find('=')), key)) {
+                return true;
+            }
+            mark = next;
+        }
+        return false;
+    }
+
+    std::string joinOptionsFor(const std::string& url)
+    {
+        size_t question = url.find('?');
+        std::string joinOptions = question == std::string::npos ? std::string() : url.substr(question);
+        for (const auto& [key, value] : rune::config::user().section("DefaultPlayer")) {
+            if (!hasOption(joinOptions, key)) {
+                joinOptions += "?" + key + "=" + value;
+            }
+        }
+        return joinOptions;
+    }
+
+    bool isServerAddress(const std::string& url)
+    {
+        std::string host = url.substr(0, url.find_first_of("?/"));
+        if (host.empty()) {
+            return false;
+        }
+        if (host.find(':') != std::string::npos || rune::iequals(host, "localhost")) {
+            return true;
+        }
+        return host.find('.') != std::string::npos && host.find_first_not_of("0123456789.") == std::string::npos;
+    }
+
+    bool collectGarbage()
+    {
+        std::string section = rune::config::system().get("Engine.Engine", "GameEngine").value_or("Engine.GameEngine");
+        return rune::iequals(rune::config::system().get(section, "CollectGarbage").value_or("False"), "True");
+    }
+
+    bool isLocalMap(const std::string& url)
+    {
+        std::string map = std::filesystem::path(url.substr(0, url.find('?'))).stem().string();
+        std::string localMap = std::filesystem::path(rune::config::system().get("URL", "LocalMap").value_or("Entry")).stem().string();
+        return rune::iequals(map, "Entry") || rune::iequals(map, localMap);
+    }
+
+    void printPlayers(rune::World& world)
+    {
+        for (rune::UObject* a : world.actors) {
+            if (a && !a->destroyed && rune::isPlayerPawn(a)) {
+                rune::Vector location = rune::actor::Location(a);
+                rune::UObject* info = rune::pawn::PlayerReplicationInfo(a);
+                std::string name = info ? rune::playerreplicationinfo::PlayerName(info) : std::string("?");
+                std::printf("pawn %s name %s role %d at %.1f %.1f %.1f health %d state %s\n", a->cls->name.c_str(), name.c_str(), rune::actor::Role(a), static_cast<double>(location.x), static_cast<double>(location.y), static_cast<double>(location.z), rune::pawn::Health(a), rune::vm::stateName(a).c_str());
+            }
+        }
+    }
+
+    rune::UObject* findPlayer(rune::World& world, const std::string& name)
+    {
+        for (rune::UObject* a : world.actors) {
+            if (a && !a->destroyed && rune::isPlayerPawn(a) && rune::pawn::PlayerReplicationInfo(a) && rune::playerreplicationinfo::PlayerName(rune::pawn::PlayerReplicationInfo(a)) == name) {
+                return a;
+            }
+        }
+        return nullptr;
+    }
+
+    std::vector<rune::UObject*> actorsOfClass(rune::World& world, const std::string& className)
+    {
+        std::vector<rune::UObject*> found;
+        for (rune::UObject* a : world.actors) {
+            if (a && !a->destroyed && a->isA(rune::Name(className))) {
+                found.push_back(a);
+            }
+        }
+        return found;
+    }
+
+    void dumpActors(rune::World& world, const std::string& rest)
+    {
+        std::istringstream words(rest);
+        std::string className;
+        words >> className;
+        std::vector<std::string> names;
+        for (std::string name; words >> name;) {
+            names.push_back(name);
+        }
+        for (rune::UObject* a : actorsOfClass(world, className)) {
+            std::string line = "actor " + a->cls->name.str();
+            for (const std::string& name : names) {
+                rune::UProperty* property = a->cls->findProperty(rune::Name(name));
+                if (property) {
+                    line += " " + name + "=" + property->toText(a->data + property->offset);
+                }
+            }
+            std::printf("%s\n", line.c_str());
+        }
+    }
+
+    void facePlayer(rune::UObject* pawn, const rune::Vector& target)
+    {
+        rune::Vector delta = target - (rune::actor::Location(pawn) + rune::Vector { 0, 0, rune::pawn::BaseEyeHeight(pawn) });
+        rune::Rotator facing;
+        facing.yaw = static_cast<int32_t>(std::atan2(delta.y, delta.x) * 32768.0f / rune::Pi);
+        facing.pitch = static_cast<int32_t>(std::atan2(delta.z, std::sqrt(delta.x * delta.x + delta.y * delta.y)) * 32768.0f / rune::Pi) & 65535;
+        rune::pawn::ViewRotation(pawn) = facing;
+        rune::actor::Velocity(pawn) = {};
+        rune::vm::Call(pawn, rune::Name("ClientSetLocation")).v(rune::actor::Location(pawn)).r(facing).run();
+        rune::Vector location = rune::actor::Location(pawn);
+        std::printf("placed at %.1f %.1f %.1f\n", static_cast<double>(location.x), static_cast<double>(location.y), static_cast<double>(location.z));
+    }
+
+    void placePlayer(rune::World& world, const std::string& rest, bool move)
+    {
+        std::istringstream words(rest);
+        std::string playerName;
+        std::string className;
+        size_t index = 0;
+        float distance = 70.0f;
+        float raise = 0.0f;
+        words >> playerName >> className >> index >> distance >> raise;
+        rune::UObject* pawn = findPlayer(world, playerName);
+        std::vector<rune::UObject*> targets = actorsOfClass(world, className);
+        if (!pawn || index >= targets.size()) {
+            std::printf("place failed\n");
+            return;
+        }
+        rune::Vector target = rune::actor::Location(targets[index]);
+        if (!move) {
+            facePlayer(pawn, target + rune::Vector { 0, 0, raise });
+            return;
+        }
+        for (int step = 0; step < 24; step++) {
+            float angle = static_cast<float>(step % 8) * rune::Pi / 4.0f;
+            float lift = static_cast<float>(step / 8) * 40.0f;
+            rune::Vector spot = target + rune::Vector { std::cos(angle) * distance, std::sin(angle) * distance, lift };
+            if (!world.fastLineCheck(spot, target) || !world.farMoveActor(pawn, spot, true, false)) {
+                continue;
+            }
+            world.farMoveActor(pawn, spot, false, false);
+            facePlayer(pawn, target + rune::Vector { 0, 0, raise });
+            return;
+        }
+        std::printf("place failed\n");
+    }
+
+    void giveItem(rune::World& world, const std::string& rest)
+    {
+        std::istringstream words(rest);
+        std::string playerName;
+        std::string className;
+        words >> playerName >> className;
+        rune::UObject* pawn = findPlayer(world, playerName);
+        rune::UClass* cls = rune::objects::findClass(className);
+        rune::UObject* item = pawn && cls ? world.spawn(cls, nullptr, rune::Name(), rune::actor::Location(pawn), {}, nullptr, true) : nullptr;
+        if (!item) {
+            std::printf("give failed\n");
+            return;
+        }
+        rune::vm::Call(item, rune::Name("Touch")).obj(pawn).run();
+        if (!item->destroyed) {
+            world.destroy(item);
+        }
+        std::printf("gave %s %s\n", playerName.c_str(), className.c_str());
+    }
+
+    bool worldAction(rune::World& world, const std::string& verb, const std::string& rest)
+    {
+        if (verb == "players") {
+            printPlayers(world);
+        } else if (verb == "dump") {
+            dumpActors(world, rest);
+        } else if (verb == "place") {
+            placePlayer(world, rest, true);
+        } else if (verb == "face") {
+            placePlayer(world, rest, false);
+        } else if (verb == "give") {
+            giveItem(world, rest);
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    std::vector<std::string> controlLines()
+    {
+        std::vector<std::string> lines;
+#ifndef _WIN32
+        static std::string buffer;
+        static bool open = true;
+        while (open) {
+            fd_set ready;
+            FD_ZERO(&ready);
+            FD_SET(0, &ready);
+            timeval none {};
+            if (select(1, &ready, nullptr, nullptr, &none) <= 0) {
+                break;
+            }
+            char chunk[512];
+            ssize_t count = read(0, chunk, sizeof(chunk));
+            if (count <= 0) {
+                open = false;
+                break;
+            }
+            buffer.append(chunk, static_cast<size_t>(count));
+        }
+        size_t end = 0;
+        while ((end = buffer.find('\n')) != std::string::npos) {
+            lines.push_back(buffer.substr(0, end));
+            buffer.erase(0, end + 1);
+        }
+#endif
+        return lines;
+    }
+
     class Game {
     public:
         explicit Game(const Options& settings)
@@ -220,97 +500,80 @@ namespace {
         {
         }
 
-        std::string videoSection()
+        static bool isWindowed(rune::DisplayMode mode)
         {
-            return rune::config::system().get("Engine.Engine", "ViewportManager").value_or("WinDrv.WindowsClient");
+            return mode == rune::DisplayMode::Windowed;
         }
 
-        int videoSetting(const char* key, int fallback)
+        std::pair<int, int> desktopSize() const
         {
-            std::optional<std::string> value = rune::config::system().get(videoSection(), key);
-            if (!value) {
-                return fallback;
+            SDL_DisplayMode desktop {};
+            if (SDL_GetDesktopDisplayMode(std::max(SDL_GetWindowDisplayIndex(window), 0), &desktop) != 0) {
+                return { options.width, options.height };
             }
-            if (*value == "True" || *value == "true") {
-                return 1;
-            }
-            if (*value == "False" || *value == "false") {
-                return 0;
-            }
-            return std::atoi(value->c_str());
+            return { desktop.w, desktop.h };
         }
 
-        rune::WindowMode configuredWindowMode()
-        {
-            auto mode = rune::config::system().get(videoSection(), "WindowMode");
-            if (mode) {
-                if (rune::iequals(*mode, "windowed")) {
-                    return rune::WindowMode::Windowed;
-                }
-                if (rune::iequals(*mode, "borderless")) {
-                    return rune::WindowMode::Borderless;
-                }
-                if (rune::iequals(*mode, "fullscreen")) {
-                    return rune::WindowMode::Fullscreen;
-                }
-            }
-            return videoSetting("StartupFullscreen", 0) ? rune::WindowMode::Fullscreen : rune::WindowMode::Windowed;
-        }
-
-        void saveVideoMode()
+        void saveVideoMode(rune::DisplayMode mode, int width, int height)
         {
             rune::Ini& ini = rune::config::system();
-            std::string section = videoSection();
-            auto mode = video.windowMode();
-            if (mode != rune::WindowMode::Borderless) {
-                int width = 0;
-                int height = 0;
-                SDL_GetWindowSize(window, &width, &height);
-                bool fullscreen = mode == rune::WindowMode::Fullscreen;
-                ini.set(section, fullscreen ? "FullscreenViewportX" : "WindowedViewportX", std::to_string(width));
-                ini.set(section, fullscreen ? "FullscreenViewportY" : "WindowedViewportY", std::to_string(height));
+            std::string section = rune::videoSection();
+            if (mode == rune::DisplayMode::Windowed) {
+                ini.set(section, "WindowedViewportX", std::to_string(width));
+                ini.set(section, "WindowedViewportY", std::to_string(height));
+            } else if (mode == rune::DisplayMode::Fullscreen) {
+                ini.set(section, "FullscreenViewportX", std::to_string(width));
+                ini.set(section, "FullscreenViewportY", std::to_string(height));
             }
-            ini.set(section, "WindowMode", rune::windowModeName(mode));
-            ini.set(section, "StartupFullscreen", mode == rune::WindowMode::Windowed ? "False" : "True");
+            ini.set(section, "DisplayMode", std::to_string(static_cast<int>(mode)));
+            ini.set(section, "StartupFullscreen", isWindowed(mode) ? "False" : "True");
             ini.save();
         }
 
-        bool applyVideoMode(rune::WindowMode mode, int width, int height)
+        std::pair<int, int> savedSize(rune::DisplayMode mode) const
         {
-            if (browser && mode == rune::WindowMode::Fullscreen) {
-                mode = rune::WindowMode::Borderless;
+            if (mode == rune::DisplayMode::Borderless) {
+                return desktopSize();
+            }
+            if (mode == rune::DisplayMode::Fullscreen) {
+                auto [desktopWidth, desktopHeight] = desktopSize();
+                return { rune::videoSetting("FullscreenViewportX", desktopWidth), rune::videoSetting("FullscreenViewportY", desktopHeight) };
+            }
+            return { rune::videoSetting("WindowedViewportX", options.width), rune::videoSetting("WindowedViewportY", options.height) };
+        }
+
+        bool applyVideoMode(rune::DisplayMode mode, int width, int height)
+        {
+            if (browser && mode == rune::DisplayMode::Fullscreen) {
+                mode = rune::DisplayMode::Borderless;
             }
             if (!video.setWindowMode(mode, width, height)) {
-                std::fprintf(stderr, "cannot change window mode: %s\n", SDL_GetError());
+                std::fprintf(stderr, "cannot change display mode: %s\n", SDL_GetError());
                 return false;
+            }
+            displayMode = mode;
+            if (!isWindowed(mode)) {
+                lastFullscreenMode = mode;
             }
             return true;
         }
 
-        bool changeWindowMode(rune::WindowMode mode)
+        void switchDisplayMode(rune::DisplayMode mode)
         {
-            int previousWidth = 0;
-            int previousHeight = 0;
-            SDL_GetWindowSize(window, &previousWidth, &previousHeight);
-            bool wasWindowed = video.windowMode() == rune::WindowMode::Windowed;
-            bool windowed = mode == rune::WindowMode::Windowed;
-            int width = videoSetting(windowed ? "WindowedViewportX" : "FullscreenViewportX", options.width);
-            int height = videoSetting(windowed ? "WindowedViewportY" : "FullscreenViewportY", options.height);
-            if (!applyVideoMode(mode, width, height)) {
-                return false;
+            auto [width, height] = savedSize(mode);
+            if (applyVideoMode(mode, width, height)) {
+                saveVideoMode(displayMode, width, height);
             }
-            if (wasWindowed && !windowed) {
-                auto& ini = rune::config::system();
-                ini.set(videoSection(), "WindowedViewportX", std::to_string(previousWidth));
-                ini.set(videoSection(), "WindowedViewportY", std::to_string(previousHeight));
-            }
-            saveVideoMode();
-            return true;
         }
 
         std::string availableResolutions()
         {
-            int display = SDL_GetWindowDisplayIndex(window);
+            std::pair<int, int> current;
+            SDL_GetWindowSize(window, &current.first, &current.second);
+            if (displayMode == rune::DisplayMode::Borderless) {
+                return std::to_string(current.first) + "x" + std::to_string(current.second);
+            }
+            int display = std::max(SDL_GetWindowDisplayIndex(window), 0);
             std::vector<std::pair<int, int>> sizes;
             for (int i = 0; i < SDL_GetNumDisplayModes(display); i++) {
                 SDL_DisplayMode mode {};
@@ -318,11 +581,47 @@ namespace {
                     sizes.emplace_back(mode.w, mode.h);
                 }
             }
+            if (displayMode == rune::DisplayMode::Windowed) {
+                static const std::pair<int, int> common[] = {
+                    { 640, 480 },
+                    { 800, 600 },
+                    { 1024, 768 },
+                    { 1152, 864 },
+                    { 1280, 720 },
+                    { 1280, 800 },
+                    { 1280, 960 },
+                    { 1280, 1024 },
+                    { 1366, 768 },
+                    { 1440, 900 },
+                    { 1600, 900 },
+                    { 1600, 1200 },
+                    { 1680, 1050 },
+                    { 1920, 1080 },
+                    { 1920, 1200 },
+                    { 2560, 1080 },
+                    { 2560, 1440 },
+                    { 2560, 1600 },
+                    { 3440, 1440 },
+                    { 3840, 2160 },
+                };
+                SDL_Rect usable {};
+                auto [desktopWidth, desktopHeight] = desktopSize();
+                if (SDL_GetDisplayUsableBounds(display, &usable) != 0) {
+                    usable = { 0, 0, desktopWidth, desktopHeight };
+                }
+                sizes.erase(std::remove_if(sizes.begin(), sizes.end(), [&](const std::pair<int, int>& size) {
+                    return size.first > desktopWidth || size.second > desktopHeight;
+                }),
+                    sizes.end());
+                for (const auto& size : common) {
+                    if (size.first <= usable.w && size.second <= usable.h) {
+                        sizes.push_back(size);
+                    }
+                }
+            }
+            sizes.push_back(current);
             std::sort(sizes.begin(), sizes.end());
             sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
-            if (sizes.size() > 16) {
-                sizes.erase(sizes.begin(), sizes.end() - 16);
-            }
             std::string text;
             for (const auto& [width, height] : sizes) {
                 if (!text.empty()) {
@@ -335,7 +634,7 @@ namespace {
 
         float displayFov(float fov, int width, int height)
         {
-            int index = std::clamp(videoSetting("FieldOfViewIndex", 3), 0, 12);
+            int index = std::clamp(rune::videoSetting("FieldOfViewIndex", 3), 0, 12);
             float wanted = 60.0f + 5.0f * static_cast<float>(index);
             float adjusted = fov + (wanted - 75.0f) * std::clamp((fov - 25.0f) / 50.0f, 0.0f, 1.0f);
             float aspect = static_cast<float>(width) / static_cast<float>(height) * 0.75f;
@@ -345,23 +644,37 @@ namespace {
         void applyRenderOptions()
         {
             rune::RenderOptions render;
-            render.anisotropy = static_cast<float>(1 << std::clamp(videoSetting("Anisotropy", 0), 0, 4));
-            render.trilinear = videoSetting("UseTrilinear", 0) != 0;
-            int multisample = std::clamp(videoSetting("Multisampling", 0), 0, 3);
+            render.anisotropy = static_cast<float>(1 << std::clamp(rune::videoSetting("Anisotropy", 0), 0, 4));
+            render.trilinear = rune::videoSetting("UseTrilinear", 0) != 0;
+            int multisample = std::clamp(rune::videoSetting("Multisampling", 0), 0, 3);
             render.multisample = multisample > 0 ? 1 << multisample : 0;
-            render.fxaa = videoSetting("FXAA", 0) != 0;
-            render.smoothLightmaps = videoSetting("SmoothLightmaps", 0) != 0;
+            render.fxaa = rune::videoSetting("FXAA", 0) != 0;
+            render.smoothLightmaps = rune::videoSetting("SmoothLightmaps", 0) != 0;
             const float detailDistances[] = { 380.0f, 1024.0f, 2048.0f };
-            render.detailDistance = detailDistances[std::clamp(videoSetting("DetailDistance", 0), 0, 2)];
-            render.fogDistance = static_cast<float>(std::atof(rune::config::system().get(videoSection(), "FogDistPercentage").value_or("1").c_str()));
-            render.lodPercentage = static_cast<float>(std::atof(rune::config::system().get(videoSection(), "LodPercentage").value_or("1").c_str()));
-            render.playerShadows = videoSetting("PlayerShadows", 0);
-            render.actorShadows = videoSetting("ActorShadows", 0);
+            render.detailDistance = detailDistances[std::clamp(rune::videoSetting("DetailDistance", 0), 0, 2)];
+            render.fogDistance = static_cast<float>(std::atof(rune::config::system().get(rune::videoSection(), "FogDistPercentage").value_or("1").c_str()));
+            render.lodPercentage = static_cast<float>(std::atof(rune::config::system().get(rune::videoSection(), "LodPercentage").value_or("1").c_str()));
+            render.playerShadows = rune::videoSetting("PlayerShadows", 0);
+            render.actorShadows = rune::videoSetting("ActorShadows", 0);
+            render.highDetailTextures = rune::videoSetting("UseS3TC", 0) != 0;
+            render.textureRate = rune::videoSetting("LimitTextureAnimation", 1) != 0 ? 60.0f : 0.0f;
+            render.ambientOcclusion = static_cast<rune::OcclusionQuality>(std::clamp(rune::videoSetting("AmbientOcclusion", 0), 0, 3));
+            render.softParticles = rune::videoSetting("SoftParticles", 0) != 0;
             renderer->setOptions(render);
             if (browser || options.frames >= 0) {
                 return;
             }
-            int vsync = std::clamp(videoSetting("VSync", 1), 0, 2);
+            int rawMouse = rune::videoSetting("RawMouseInput", 0) != 0 ? 1 : 0;
+            if (rawMouse != appliedRawMouse) {
+                appliedRawMouse = rawMouse;
+                SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_MODE_WARP, rawMouse ? "0" : "1");
+                SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, rawMouse ? "0" : "1");
+                if (SDL_GetRelativeMouseMode()) {
+                    SDL_SetRelativeMouseMode(SDL_FALSE);
+                    SDL_SetRelativeMouseMode(SDL_TRUE);
+                }
+            }
+            int vsync = std::clamp(rune::videoSetting("VSync", 1), 0, 2);
             if (vsync != appliedVSync) {
                 appliedVSync = vsync;
                 if (vsync != 2 || !video.setSwapInterval(-1)) {
@@ -373,7 +686,7 @@ namespace {
         void limitFrameRate()
         {
             const int limits[] = { 0, 30, 60, 75, 120, 144, 165, 240 };
-            int limit = limits[std::clamp(videoSetting("FrameRateLimit", 0), 0, 7)];
+            int limit = limits[std::clamp(rune::videoSetting("FrameRateLimit", 0), 0, 7)];
             if (browser || limit == 0 || options.frames >= 0) {
                 return;
             }
@@ -399,7 +712,6 @@ namespace {
             rune::engine::initialize(rune::config::findGameRoot(RUNE_GAME_DATA).string());
             rune::audio::initialize();
             rune::audio::setLightRandom(rune::lightRandomBase);
-            attachExtraOptions();
             if (!openVideo()) {
                 return false;
             }
@@ -420,20 +732,33 @@ namespace {
                 return availableResolutions();
             };
             rune::console::setResHook = [this](int width, int height) {
-                if (applyVideoMode(video.windowMode(), width, height)) {
-                    saveVideoMode();
+                if (displayMode == rune::DisplayMode::Borderless) {
+                    return;
                 }
+                if (!applyVideoMode(displayMode, width, height)) {
+                    return;
+                }
+                int actualWidth = width;
+                int actualHeight = height;
+                SDL_GetWindowSize(window, &actualWidth, &actualHeight);
+                saveVideoMode(displayMode, actualWidth, actualHeight);
             };
-            rune::console::currentWindowModeHook = [this]() {
-                return std::string(rune::windowModeName(video.windowMode()));
-            };
-            rune::console::setWindowModeHook = [this](const std::string& mode) {
-                auto requested = mode == "borderless" ? rune::WindowMode::Borderless : mode == "fullscreen" ? rune::WindowMode::Fullscreen
-                                                                                                            : rune::WindowMode::Windowed;
-                return changeWindowMode(requested);
+            rune::setDisplayModeHook = [this](rune::DisplayMode mode) {
+                switchDisplayMode(mode);
             };
             rune::console::toggleFullscreenHook = [this]() {
-                changeWindowMode(video.windowMode() == rune::WindowMode::Windowed ? rune::WindowMode::Fullscreen : rune::WindowMode::Windowed);
+                switchDisplayMode(isWindowed(displayMode) ? lastFullscreenMode : rune::DisplayMode::Windowed);
+            };
+            rune::console::endFullscreenHook = [this]() {
+                if (!isWindowed(displayMode)) {
+                    switchDisplayMode(rune::DisplayMode::Windowed);
+                }
+            };
+            rune::console::reconnectHook = [this]() {
+                if (!lastUrl.empty()) {
+                    pendingMap = lastUrl;
+                    pendingTravelType = rune::TRAVEL_Absolute;
+                }
             };
             rune::console::paintProgressHook = [this]() {
                 paintProgress();
@@ -465,9 +790,9 @@ namespace {
             }
             rune::console::applyAudioSettings();
             if (options.frames < 0 && !options.sizeGiven) {
-                auto mode = configuredWindowMode();
-                bool windowed = mode == rune::WindowMode::Windowed;
-                applyVideoMode(mode, videoSetting(windowed ? "WindowedViewportX" : "FullscreenViewportX", options.width), videoSetting(windowed ? "WindowedViewportY" : "FullscreenViewportY", options.height));
+                rune::DisplayMode mode = rune::displayModeSetting();
+                auto [width, height] = savedSize(mode);
+                applyVideoMode(mode, width, height);
             }
             rune::CanvasHooks& hooks = rune::canvasHooks();
             hooks.drawActor = [this](rune::UObject* actor, bool wireframe, bool clearZ, const rune::ActorFrame& region) {
@@ -512,10 +837,11 @@ namespace {
             return openMap(map);
         }
 
-        bool openMap(const std::string& url, bool carryItems = false, bool serverTravel = false)
+        bool openMap(const std::string& requested, bool carryItems = false, bool serverTravel = false)
         {
-            if (rune::net::isHostUrl(url.substr(0, url.find('?')))) {
-                return joinServer(url);
+            std::string url = rune::stripProtocol(requested);
+            if (isServerAddress(url)) {
+                return connect(url);
             }
             std::vector<rune::TravelActor> travel;
             std::vector<std::pair<std::string, std::string>> travelInfo;
@@ -561,11 +887,13 @@ namespace {
             if (rune::UObject* console = scriptConsole()) {
                 rune::vm::event(console, rune::Name("NotifyLevelChange"));
             }
-            if (netDriver) {
-                netDriver->attach(nullptr);
+            if (driver) {
+                driver->setWorld(nullptr);
             }
+            rune::Name previousPackage;
             if (world && world->level) {
-                rune::objects::unloadPackage(world->level->outermost()->name);
+                previousPackage = world->level->outermost()->name;
+                rune::objects::unloadPackage(previousPackage);
             }
             bool restart = !loading && (target.find("?restart") != std::string::npos || target.find("?RESTART") != std::string::npos);
             if (loading || restart) {
@@ -577,6 +905,9 @@ namespace {
             }
             world.reset();
             canvasObject = nullptr;
+            if (collectGarbage()) {
+                rune::objects::collectPackage(previousPackage);
+            }
             world = std::make_unique<rune::World>();
             world->viewport = viewport;
             world->incomingTravel = std::move(travel);
@@ -590,33 +921,33 @@ namespace {
             world->inputHook = [](rune::UObject* player, float delta) {
                 rune::console::readInput(player, delta);
             };
-            bool hosting = hasOption(target, "listen") || (serverTravel && netDriver && netDriver->server());
-            if (netDriver && (!hosting || !netDriver->server())) {
+            bool hosting = hasOption(target, "listen") || (serverTravel && driver && driver->server);
+            if (driver && (!hosting || !driver->server)) {
                 closeNet();
             }
-            if (hosting) {
+            if (hosting && !driver) {
+                transport = listenOn(listenPort(options, target));
+                if (transport) {
+                    driver = std::make_unique<rune::net::Driver>(*transport, true);
+                } else {
+                    std::fprintf(stderr, "cannot listen on port %d\n", listenPort(options, target));
+                }
+            }
+            if (hosting && driver) {
                 world->netMode = rune::net::NM_ListenServer;
-                world->netDriver = netDriver.get();
+                world->netPort = listenPort(options, target);
+                driver->setWorld(world.get());
             }
             if (!world->loadMap(target)) {
                 return false;
             }
-            if (hosting) {
-                if (!netDriver) {
-                    std::string error;
-                    netDriver = rune::net::Driver::listen(listenPort(target), error);
-                    if (!netDriver) {
-                        std::fprintf(stderr, "%s\n", error.c_str());
-                    }
-                }
-                world->netDriver = netDriver.get();
-                if (netDriver) {
-                    netDriver->attach(world.get());
-                    world->spawnServerActors(rune::config::system().getAll("Engine.GameEngine", "ServerActors"));
-                }
+            if (hosting && driver) {
+                world->spawnServerActors(rune::config::system().getAll("Engine.GameEngine", "ServerActors"));
             }
             if (loading) {
                 world->url = world->level->url;
+            } else if (!isLocalMap(target)) {
+                lastUrl = target;
             }
             rune::console::resetInput(world->player());
             precacheOnFlip = video.device() == rune::RendererKind::Hardware && rune::config::system().get(hardwareDevice, "UsePrecache").value_or("False") == "True";
@@ -629,7 +960,7 @@ namespace {
             int height = 0;
             video.drawableSize(width, height);
             render(width, height);
-            renderer->applyBrightness(static_cast<float>(std::atof(rune::config::system().get(videoSection(), "Brightness").value_or("0.5").c_str())));
+            renderer->applyBrightness(static_cast<float>(std::atof(rune::config::system().get(rune::videoSection(), "Brightness").value_or("0.5").c_str())));
             video.present();
         }
 
@@ -759,7 +1090,7 @@ namespace {
         void handleTravel()
         {
             if (!pendingMap.empty()) {
-                std::string url = rune::travelUrl(world ? world->url : std::string(), pendingMap, pendingTravelType);
+                std::string url = isServerAddress(pendingMap) ? pendingMap : rune::travelUrl(world ? world->url : std::string(), pendingMap, pendingTravelType);
                 pendingMap.clear();
                 openMap(url);
                 return;
@@ -768,88 +1099,62 @@ namespace {
                 std::string url = rune::travelUrl(world->url, world->travelUrl, world->travelType);
                 bool items = world->travelItems;
                 world->travelPending = false;
-                bool following = netDriver && !netDriver->server() && world->travelType == rune::TRAVEL_Relative && !rune::net::isHostUrl(world->travelUrl.substr(0, world->travelUrl.find('?')));
+                bool following = driver && !driver->server && world->travelType == rune::TRAVEL_Relative && !isServerAddress(world->travelUrl);
                 if (following) {
                     return;
                 }
                 openMap(url, items, true);
+            }
+        }
+
+        void pollNetwork(float delta)
+        {
+            if (!driver) {
                 return;
             }
-            std::string welcome;
-            if (netDriver && !netDriver->server() && netDriver->takeWelcome(welcome)) {
-                startClientWorld(welcome);
-                return;
-            }
-            if (netDriver && netDriver->disconnected()) {
-                std::fprintf(stderr, "disconnected: %s\n", netDriver->reason().c_str());
-                auto local = rune::config::system().get("URL", "LocalMap");
+            driver->tick(delta);
+            if (driver->closed) {
+                std::string reason = driver->failure;
+                std::fprintf(stderr, "disconnected: %s\n", reason.c_str());
+                bool inGame = world && world->netMode == rune::net::NM_Client;
                 closeNet();
-                openMap(local ? *local : "Entry");
-            }
-        }
-
-        uint16_t listenPort(const std::string& url)
-        {
-            size_t mark = url.find('?');
-            while (mark != std::string::npos) {
-                size_t next = url.find('?', mark + 1);
-                std::string option = url.substr(mark + 1, next == std::string::npos ? std::string::npos : next - mark - 1);
-                if (option.size() > 5 && rune::iequals(option.substr(0, 5), "port=")) {
-                    return static_cast<uint16_t>(std::atoi(option.substr(5).c_str()));
+                if (inGame || !world) {
+                    openMap(rune::config::system().get("URL", "LocalMap").value_or("Entry"));
                 }
-                mark = next;
-            }
-            auto configured = rune::config::system().get("URL", "Port");
-            return configured ? static_cast<uint16_t>(std::atoi(configured->c_str())) : rune::net::DefaultPort;
-        }
-
-        bool hasOption(const std::string& url, const std::string& key)
-        {
-            size_t mark = url.find('?');
-            while (mark != std::string::npos) {
-                size_t next = url.find('?', mark + 1);
-                std::string option = url.substr(mark + 1, next == std::string::npos ? std::string::npos : next - mark - 1);
-                std::string name = option.substr(0, option.find('='));
-                if (rune::iequals(name, key)) {
-                    return true;
+                if (rune::UObject* console = scriptConsole()) {
+                    rune::vm::Call failure(console, rune::Name("ConnectFailure"));
+                    if (failure.valid()) {
+                        failure.s(reason).s(serverUrl).run();
+                    }
                 }
-                mark = next;
+                return;
             }
-            return false;
+            if (!driver->welcomeUrl.empty()) {
+                std::string url = driver->welcomeUrl;
+                driver->welcomeUrl.clear();
+                startClientWorld(url);
+            }
         }
 
         void closeNet()
         {
-            if (world) {
-                world->netDriver = nullptr;
-            }
-            netDriver.reset();
+            driver.reset();
+            transport.reset();
         }
 
-        bool joinServer(const std::string& url)
+        bool connect(const std::string& url)
         {
-            std::string address = url.substr(0, url.find('?'));
-            std::string loginOptions = url.substr(address.size());
-            for (const auto& [key, value] : rune::config::user().section("DefaultPlayer")) {
-                if (!hasOption(loginOptions, key)) {
-                    loginOptions += "?" + key + "=" + value;
-                }
-            }
-            std::string host = address.substr(0, address.find(':'));
-            uint16_t port = rune::net::DefaultPort;
-            if (address.find(':') != std::string::npos) {
-                port = static_cast<uint16_t>(std::atoi(address.substr(address.find(':') + 1).c_str()));
-            }
             closeNet();
-            std::string error;
-            std::unique_ptr<rune::net::Driver> driver = rune::net::Driver::connect(host, port, loginOptions, error);
-            std::string map;
-            if (!driver || !driver->waitForWelcome(10.0, map, error)) {
-                std::fprintf(stderr, "cannot join %s: %s\n", address.c_str(), error.c_str());
+            transport = connectTo(url.substr(0, url.find_first_of("?/")));
+            if (!transport) {
+                std::fprintf(stderr, "cannot connect to %s\n", url.c_str());
                 return false;
             }
-            netDriver = std::move(driver);
-            return startClientWorld(map);
+            driver = std::make_unique<rune::net::Driver>(*transport, false);
+            joinOptions = joinOptionsFor(url);
+            serverUrl = url;
+            lastUrl = url;
+            return true;
         }
 
         bool startClientWorld(const std::string& map)
@@ -858,13 +1163,13 @@ namespace {
                 return false;
             }
             world->netMode = rune::net::NM_Client;
-            world->netDriver = netDriver.get();
-            netDriver->attach(world.get());
+            driver->setWorld(world.get());
             if (!world->loadMap(map)) {
                 closeNet();
                 return false;
             }
-            netDriver->join();
+            rune::console::resetInput(world->player());
+            driver->join(joinOptions);
             return true;
         }
 
@@ -875,44 +1180,25 @@ namespace {
             if (rune::UObject* console = scriptConsole()) {
                 rune::vm::event(console, rune::Name("NotifyLevelChange"));
             }
-            if (netDriver) {
-                netDriver->attach(nullptr);
+            if (driver) {
+                driver->setWorld(nullptr);
             }
+            rune::Name previousPackage;
             if (world && world->level) {
-                rune::objects::unloadPackage(world->level->outermost()->name);
+                previousPackage = world->level->outermost()->name;
+                rune::objects::unloadPackage(previousPackage);
             }
             world.reset();
             canvasObject = nullptr;
+            if (collectGarbage()) {
+                rune::objects::collectPackage(previousPackage);
+            }
             world = std::make_unique<rune::World>();
             world->viewport = viewport;
             world->inputHook = [](rune::UObject* player, float delta) {
                 rune::console::readInput(player, delta);
             };
             return true;
-        }
-
-        void attachExtraOptions()
-        {
-            rune::UClass* optionsTop = rune::objects::findClass("RMenu.RuneMenuOptionsTop");
-            rune::UClass* extra = rune::objects::findClass("RuneExtra.RuneExtraOptionsTop");
-            if (optionsTop && extra) {
-                rune::objects::replaceClass(optionsTop, extra);
-            }
-            rune::UClass* videoPage = rune::objects::findClass("RMenu.RuneMenuVideoOptionsClientWindow");
-            rune::UClass* extraVideo = rune::objects::findClass("RuneExtra.RuneExtraVideoOptionsClientWindow");
-            if (videoPage && extraVideo) {
-                rune::objects::replaceClass(videoPage, extraVideo);
-            }
-            rune::UClass* hud = rune::objects::findClass("RuneI.RuneHUD");
-            rune::UClass* extraHud = rune::objects::findClass("RuneExtra.RuneExtraHUD");
-            if (hud && extraHud) {
-                rune::objects::replaceClass(hud, extraHud);
-            }
-            rune::UClass* page = rune::objects::findClass("RuneExtra.RuneExtraOptionsClientWindow");
-            rune::UProperty* property = page ? page->findProperty(rune::Name("bLargeText")) : nullptr;
-            if (property) {
-                largeText = reinterpret_cast<uint32_t*>(page->defaultObject->data + property->offset);
-            }
         }
 
         void render(int width, int height)
@@ -972,12 +1258,18 @@ namespace {
                     if (drawWorld) {
                         drawScreenFlash(player, width, height);
                     }
-                    rune::postRenderHud(player, canvasActor, largeText && *largeText ? 2.0f : 1.0f);
+                    rune::postRenderHud(player, canvasActor, rune::videoSetting("LargeText", 0) != 0 ? 2.0f : 1.0f);
                     rune::UObject* console = scriptConsole();
                     if (console) {
-                        rune::console::FrameX(console) = static_cast<float>(width);
-                        rune::console::FrameY(console) = static_cast<float>(height);
+                        float scale = static_cast<float>(rune::uiScale(height));
+                        rune::ScaledCanvas scaled(renderer->canvas(), scale);
+                        hooks.target = &scaled;
+                        rune::canvas::ClipX(canvasActor) = static_cast<float>(width) / scale;
+                        rune::canvas::ClipY(canvasActor) = static_cast<float>(height) / scale;
+                        rune::console::FrameX(console) = static_cast<float>(width) / scale;
+                        rune::console::FrameY(console) = static_cast<float>(height) / scale;
                         rune::vm::Call(console, rune::Name("PostRender")).obj(canvasActor).run();
+                        hooks.target = &renderer->canvas();
                     }
                 }
                 hooks.hasView = false;
@@ -1015,7 +1307,10 @@ namespace {
                     rune::Vector location = rune::actor::Location(player);
                     std::printf("player at %.1f %.1f %.1f yaw %d state %s health %d\n", static_cast<double>(location.x), static_cast<double>(location.y), static_cast<double>(location.z), rune::actor::Rotation(player).yaw & 65535, rune::vm::stateName(player).c_str(), rune::pawn::Health(player));
                 }
+            } else if (world) {
+                worldAction(*world, verb, rest);
             }
+            std::fflush(stdout);
         }
 
         void begin()
@@ -1058,6 +1353,7 @@ namespace {
             if (entryWorld && world && world.get() != entryWorld.get()) {
                 entryWorld->tick(delta);
             }
+            pollNetwork(delta);
             if (world) {
                 movies.tick(*world, delta);
             }
@@ -1074,7 +1370,7 @@ namespace {
             int height = 0;
             video.drawableSize(width, height);
             render(width, height);
-            renderer->applyBrightness(static_cast<float>(std::atof(rune::config::system().get(videoSection(), "Brightness").value_or("0.5").c_str())));
+            renderer->applyBrightness(static_cast<float>(std::atof(rune::config::system().get(rune::videoSection(), "Brightness").value_or("0.5").c_str())));
             rune::audio::update(viewLocation, viewRotation, delta);
             if (!pendingShot.empty()) {
                 std::vector<uint8_t> pixels;
@@ -1088,6 +1384,13 @@ namespace {
             for (const auto& [actionFrame, action] : options.actions) {
                 if (actionFrame == frame) {
                     scriptedAction(action);
+                }
+            }
+            if (options.control) {
+                for (const std::string& line : controlLines()) {
+                    scriptedAction(line);
+                    std::printf("done\n");
+                    std::fflush(stdout);
                 }
             }
             if (options.frames >= 0 && frame >= options.frames) {
@@ -1156,6 +1459,7 @@ namespace {
         void attachVideo()
         {
             window = video.window();
+            rune::icon::applyToWindow(window, rune::config::findGameRoot(RUNE_GAME_DATA) / "Help" / "Rune.ico");
             renderer = &video.renderer();
             rune::canvasHooks().target = &renderer->canvas();
             appliedVSync = -1;
@@ -1176,7 +1480,7 @@ namespace {
             if (device == video.device()) {
                 return;
             }
-            auto mode = video.windowMode();
+            rune::DisplayMode mode = displayMode;
             int width = 0;
             int height = 0;
             SDL_GetWindowSize(window, &width, &height);
@@ -1200,9 +1504,12 @@ namespace {
         bool precacheOnFlip = false;
         std::unique_ptr<rune::World> entryWorld;
         std::unique_ptr<rune::World> world;
-        std::unique_ptr<rune::net::Driver> netDriver;
+        std::unique_ptr<rune::net::Transport> transport;
+        std::unique_ptr<rune::net::Driver> driver;
+        std::string joinOptions;
+        std::string serverUrl;
+        std::string lastUrl;
         rune::UObject* canvasObject = nullptr;
-        uint32_t* largeText = nullptr;
         rune::MoviePlayer movies;
         std::string pendingMap;
         int32_t pendingTravelType = rune::TRAVEL_Partial;
@@ -1215,16 +1522,178 @@ namespace {
         uint64_t last = 0;
         int frame = 0;
         int appliedVSync = -1;
+        int appliedRawMouse = -1;
+        rune::DisplayMode displayMode = rune::DisplayMode::Windowed;
+        rune::DisplayMode lastFullscreenMode = rune::DisplayMode::Borderless;
         uint64_t frameDeadline = 0;
     };
+}
+
+namespace {
+    constexpr float MaxFrameSeconds = 0.25f;
+    constexpr int MaxSteps = 4;
+
+    volatile std::sig_atomic_t stopRequested = 0;
+
+    void requestStop(int)
+    {
+        stopRequested = 1;
+    }
+
+    int runHeadless(const Options& options)
+    {
+        SDL_Init(SDL_INIT_TIMER);
+        rune::engine::initialize(rune::config::findGameRoot(RUNE_GAME_DATA).string());
+        bool server = options.dedicated;
+        std::string startMap = options.map.empty() ? std::string("DM-Hel?game=RuneI.RuneMultiPlayer") : options.map;
+        int port = listenPort(options, startMap);
+        std::unique_ptr<rune::net::Transport> transport = server ? listenOn(port) : connectTo(options.map.substr(0, options.map.find_first_of("?/")));
+        if (!transport) {
+            std::fprintf(stderr, server ? "cannot listen on port %d\n" : "cannot connect\n", port);
+            return 1;
+        }
+        std::signal(SIGINT, requestStop);
+        std::signal(SIGTERM, requestStop);
+        rune::net::Driver driver(*transport, server);
+        std::unique_ptr<rune::World> world;
+        std::string pendingMap;
+        if (server) {
+            pendingMap = startMap;
+        }
+        int32_t pendingTravelType = rune::TRAVEL_Absolute;
+        bool running = true;
+        rune::console::openMapHook = [&](const std::string& url, int32_t travelType) {
+            if (server) {
+                pendingMap = url;
+                pendingTravelType = travelType;
+            }
+        };
+        rune::console::quitHook = [&]() {
+            running = false;
+        };
+        uint64_t last = SDL_GetPerformanceCounter();
+        float step = 1.0f / driver.tickRate;
+        float accumulated = 0;
+        while (running && !stopRequested) {
+            if (world && world->travelPending) {
+                world->travelPending = false;
+                if (server) {
+                    pendingMap = world->travelUrl;
+                    pendingTravelType = world->travelType;
+                }
+            }
+            if (!server && !driver.welcomeUrl.empty()) {
+                pendingMap = driver.welcomeUrl;
+                pendingTravelType = rune::TRAVEL_Absolute;
+                driver.welcomeUrl.clear();
+            }
+            if (!pendingMap.empty()) {
+                std::string url = rune::travelUrl(world ? world->url : std::string(), pendingMap, pendingTravelType);
+                pendingMap.clear();
+                driver.setWorld(nullptr);
+                rune::Name previousPackage;
+                if (world && world->level) {
+                    previousPackage = world->level->outermost()->name;
+                    rune::objects::unloadPackage(previousPackage);
+                }
+                world.reset();
+                if (collectGarbage()) {
+                    rune::objects::collectPackage(previousPackage);
+                }
+                world = std::make_unique<rune::World>();
+                world->netMode = server ? rune::NM_DedicatedServer : rune::NM_Client;
+                world->netPort = server ? port : 0;
+                world->inputHook = [](rune::UObject* player, float delta) {
+                    rune::console::readInput(player, delta);
+                };
+                driver.setWorld(world.get());
+                if (!world->loadMap(url)) {
+                    std::fprintf(stderr, "cannot load %s\n", url.c_str());
+                    return 1;
+                }
+                if (server) {
+                    world->spawnServerActors(rune::config::system().getAll("Engine.GameEngine", "ServerActors"));
+                    std::printf("server running %s on port %d\n", world->url.c_str(), port);
+                    std::fflush(stdout);
+                } else {
+                    driver.join(joinOptionsFor(options.map));
+                }
+                for (const std::string& command : options.commands) {
+                    rune::console::execute(nullptr, command);
+                }
+            }
+            uint64_t now = SDL_GetPerformanceCounter();
+            float delta = std::min(static_cast<float>(now - last) / static_cast<float>(SDL_GetPerformanceFrequency()), MaxFrameSeconds);
+            last = now;
+            if (server) {
+                accumulated += delta;
+                int steps = 0;
+                while (accumulated >= step && steps < MaxSteps) {
+                    if (world) {
+                        world->tick(step);
+                    }
+                    driver.tick(step);
+                    accumulated -= step;
+                    steps++;
+                }
+                accumulated = std::min(accumulated, step);
+            } else {
+                if (world) {
+                    world->tick(delta);
+                }
+                driver.tick(delta);
+            }
+            if (driver.closed) {
+                std::printf("disconnected: %s\n", driver.failure.c_str());
+                return 1;
+            }
+            if (options.control && world) {
+                for (const std::string& line : controlLines()) {
+                    size_t space = line.find(' ');
+                    std::string verb = line.substr(0, space);
+                    std::string rest = space == std::string::npos ? std::string() : line.substr(space + 1);
+                    if (verb == "exec") {
+                        rune::console::execute(world->player(), rest);
+                    } else if (verb == "press" || verb == "release") {
+                        rune::console::key(rune::console::keyFromName(rest), verb == "press" ? rune::IST_Press : rune::IST_Release, 0);
+                    } else {
+                        worldAction(*world, verb, rest);
+                    }
+                    std::printf("done\n");
+                    std::fflush(stdout);
+                }
+            }
+            if (server) {
+                SDL_Delay(static_cast<uint32_t>(std::max((step - accumulated) * 1000.0f, 1.0f)));
+            } else {
+                SDL_Delay(20);
+            }
+        }
+        driver.setWorld(nullptr);
+        return 0;
+    }
+
+    int startupFailure(const std::string& message, SDL_Window* window)
+    {
+        std::fprintf(stderr, "%s\n", message.c_str());
+#ifdef __EMSCRIPTEN__
+        (void)window;
+        showPageError(message.c_str());
+#else
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Rune", message.c_str(), window);
+#endif
+        return 1;
+    }
 }
 
 int main(int argc, char** argv)
 {
     Options options = parseOptions(argc, argv);
+    if (options.dedicated || options.headless) {
+        return runHeadless(options);
+    }
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
-        std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
-        return 1;
+        return startupFailure(std::string("Could not initialize the video system: ") + SDL_GetError(), nullptr);
     }
     SDL_StartTextInput();
     rune::vm::setCriticalHandler([](const std::string& message) {
@@ -1237,8 +1706,7 @@ int main(int argc, char** argv)
     try {
         Game* game = new Game(options);
         if (!game->start()) {
-            std::fprintf(stderr, "failed to start game\n");
-            return 1;
+            return startupFailure("The starting map could not be loaded.", nullptr);
         }
         game->begin();
         emscripten_set_pointerlockchange_callback(EMSCRIPTEN_EVENT_TARGET_DOCUMENT, game, true, [](int, const EmscriptenPointerlockChangeEvent* event, void* data) -> EM_BOOL {
@@ -1257,7 +1725,7 @@ int main(int argc, char** argv)
                 try {
                     running->step();
                 } catch (const std::exception& error) {
-                    std::fprintf(stderr, "error: %s\n", error.what());
+                    startupFailure(error.what(), nullptr);
                     emscripten_cancel_main_loop();
                     return;
                 }
@@ -1267,8 +1735,7 @@ int main(int argc, char** argv)
             },
             game, 0, true);
     } catch (const std::exception& error) {
-        std::fprintf(stderr, "error: %s\n", error.what());
-        return 1;
+        return startupFailure(error.what(), nullptr);
     }
     return 0;
 #else
@@ -1276,14 +1743,12 @@ int main(int argc, char** argv)
     try {
         Game game(options);
         if (!game.start()) {
-            std::fprintf(stderr, "failed to start game\n");
-            result = 1;
+            result = startupFailure("The starting map could not be loaded.", nullptr);
         } else {
             result = game.run();
         }
     } catch (const std::exception& error) {
-        std::fprintf(stderr, "error: %s\n", error.what());
-        result = 1;
+        result = startupFailure(error.what(), nullptr);
     }
     rune::audio::shutdown();
     SDL_Quit();

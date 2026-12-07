@@ -85,7 +85,7 @@ namespace rune {
         UObject* spawnPlayActor(UObject* player, uint8_t remoteRole, const std::string& url, std::string& error);
         void possessLocal(UObject* pawn);
         void spawnServerActors(const std::vector<std::string>& entries);
-        bool destroy(UObject* actor, bool netForce = false);
+        bool destroy(UObject* actor);
         bool inStasis(UObject* actor);
 
         bool findSpot(const Vector& extent, Vector& location, bool checkActors, bool assumeFit);
@@ -134,10 +134,14 @@ namespace rune {
         size_t firstDynamicActor = 0;
         bool inTick = false;
         std::vector<UObject*> newlySpawned;
-        size_t runtimeStart = 0;
+        std::vector<UObject*> runtimeObjects;
+        std::vector<UObject*> dying;
+        size_t runtimeScanned = 0;
+        bool collectGarbage = false;
         std::function<void(UObject*, float)> inputHook;
         uint8_t netMode = 0;
-        net::Driver* netDriver = nullptr;
+        int32_t netPort = 0;
+        net::Driver* net = nullptr;
         static inline bool allAdmin = false;
         bool loginPlayer = true;
         std::unordered_map<UObject*, std::vector<Vector>> renderedJoints;

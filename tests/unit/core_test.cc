@@ -5,6 +5,7 @@
 #include "engine/console.h"
 #include "engine/input.h"
 #include "engine/props_engine.h"
+#include "engine/resources.h"
 #include "engine/world.h"
 
 #include <catch_amalgamated.hpp>
@@ -601,4 +602,28 @@ TEST_CASE("a button bound to two keys is released by either key", "[data]")
         rune::console::loadBindings();
     }
     rune::objects::unloadPackage(rune::Name("RagnarVillage2"));
+}
+
+TEST_CASE("a travel URL that names only a portal stays on the current map", "[url]")
+{
+    CHECK(rune::travelUrl("Map1#Start?Name=A", "#Exit", rune::TRAVEL_Relative) == "Map1#Exit?Name=A");
+    CHECK(rune::travelUrl("Map1/Start?Name=A", "#Exit?Name=B", rune::TRAVEL_Relative) == "Map1#Exit?Name=B");
+    CHECK(rune::travelUrl("Map1?Name=A", "", rune::TRAVEL_Relative) == "Map1?Name=A");
+}
+
+TEST_CASE("a remapped font draws each character with the glyph its remap names and a space for the rest", "[font]")
+{
+    rune::UFont font;
+    rune::FontPage page;
+    for (int32_t i = 0; i < 256; i++) {
+        page.characters.push_back({ i, 0, 1, 1 });
+    }
+    font.pages.push_back(page);
+    REQUIRE(font.glyph('A', nullptr)->u == 'A');
+    font.remap = { { 'A', 'B' } };
+    font.remapped = true;
+    CHECK(font.glyph('A', nullptr)->u == 'B');
+    CHECK(font.glyph('C', nullptr)->u == ' ');
+    font.remapped = false;
+    CHECK(font.glyph('A', nullptr)->u == 'A');
 }

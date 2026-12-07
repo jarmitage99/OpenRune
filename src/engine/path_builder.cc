@@ -210,12 +210,6 @@ namespace rune {
                     return true;
                 }
 
-                bool traceClear(const Vector& end, const Vector& start)
-                {
-                    CheckResult hit;
-                    return !world.lineCheck(hit, start, end, {}, scout, TraceMoversLevel);
-                }
-
                 int findBestReachable(ReachSpec& spec, const Vector& start, const Vector& destination, float startHeight)
                 {
                     setCollisionSize(scout, 12.0f, 10.0f);

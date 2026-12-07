@@ -3,7 +3,7 @@
 namespace rune::compiler {
     const std::vector<AssetHandler>& assetHandlers()
     {
-        static const std::vector<AssetHandler> handlers = { textureAssets(), audioAssets() };
+        static const std::vector<AssetHandler> handlers = { textureAssets(), audioAssets(), meshAssets() };
         return handlers;
     }
 

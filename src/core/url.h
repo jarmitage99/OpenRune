@@ -10,4 +10,5 @@ namespace rune {
 
     std::string travelUrl(const std::string& base, const std::string& text, int32_t travelType);
     std::string urlOption(const std::string& url, const std::string& key);
+    std::string stripProtocol(const std::string& url);
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <climits>
 #include <cmath>
 #include <cstdint>
 
@@ -142,6 +143,14 @@ namespace rune {
     };
 
     constexpr float Pi = 3.14159265358979f;
+
+    inline int32_t floatToInt(float value)
+    {
+        if (!(value >= -2147483648.0f && value < 2147483648.0f)) {
+            return INT32_MIN;
+        }
+        return static_cast<int32_t>(value);
+    }
 
     inline float unrToRad(int32_t value)
     {

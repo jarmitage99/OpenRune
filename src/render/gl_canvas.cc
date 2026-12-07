@@ -15,6 +15,11 @@ namespace rune {
         glSamplerParameteri(nearestSampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glSamplerParameteri(nearestSampler, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glSamplerParameteri(nearestSampler, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        glGenSamplers(1, &clampedSampler);
+        glSamplerParameteri(clampedSampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+        glSamplerParameteri(clampedSampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glSamplerParameteri(clampedSampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glSamplerParameteri(clampedSampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
 
     GLCanvas::~GLCanvas()
@@ -23,6 +28,7 @@ namespace rune {
         if (imageTexture) {
             glDeleteTextures(1, &imageTexture);
         }
+        glDeleteSamplers(1, &clampedSampler);
     }
 
     void GLCanvas::begin(int w, int h)
@@ -96,7 +102,8 @@ namespace rune {
         shader.setFlags(flags);
         shader.setBlend(mode);
         shader.bindTexture(currentTexture);
-        glBindSampler(0, currentSmooth ? 0 : nearestSampler);
+        uint32_t sampler = currentClamped ? clampedSampler : 0;
+        glBindSampler(0, currentSmooth ? sampler : nearestSampler);
         shader.draw(vertices, currentPrimitive);
         glBindSampler(0, 0);
         vertices.clear();
@@ -127,15 +134,16 @@ namespace rune {
         clipping = false;
     }
 
-    void GLCanvas::prepare(uint32_t texture, BlendStyle style, bool masked, bool smooth, uint32_t primitive)
+    void GLCanvas::prepare(uint32_t texture, BlendStyle style, bool masked, bool smooth, bool clamped, uint32_t primitive)
     {
-        if (!vertices.empty() && (texture != currentTexture || style != currentStyle || masked != currentMasked || smooth != currentSmooth || primitive != currentPrimitive)) {
+        if (!vertices.empty() && (texture != currentTexture || style != currentStyle || masked != currentMasked || smooth != currentSmooth || clamped != currentClamped || primitive != currentPrimitive)) {
             flush();
         }
         currentTexture = texture;
         currentStyle = style;
         currentMasked = masked;
         currentSmooth = smooth;
+        currentClamped = clamped;
         currentPrimitive = primitive;
     }
 
@@ -158,9 +166,18 @@ namespace rune {
         } else if (texture) {
             return;
         }
-        prepare(id, style, masked, smooth, GL_TRIANGLES);
+        bool clamped = u >= 0 && v >= 0 && u + ul <= texWidth && v + vl <= texHeight;
+        prepare(id, style, masked, smooth, clamped, GL_TRIANGLES);
         if (style == BlendStyle::Modulated) {
             color = { 1, 1, 1, 1 };
+        }
+        if (!smooth) {
+            float left = std::floor(x + 0.5f);
+            float top = std::floor(y + 0.5f);
+            w = std::floor(x + w + 0.5f) - left;
+            h = std::floor(y + h + 0.5f) - top;
+            x = left;
+            y = top;
         }
         pushQuad(x, y, w, h, u / texWidth, v / texHeight, (u + ul) / texWidth, (v + vl) / texHeight, color);
     }
@@ -206,7 +223,7 @@ namespace rune {
         } else {
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, imageWidth, imageHeight, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
         }
-        prepare(imageTexture, BlendStyle::Normal, false, true, GL_TRIANGLES);
+        prepare(imageTexture, BlendStyle::Normal, false, true, false, GL_TRIANGLES);
         pushQuad(x, y, w, h, 0, 0, 1, 1, { 1, 1, 1, 1 });
         flush();
     }
@@ -218,7 +235,7 @@ namespace rune {
 
     void GLCanvas::drawLine(float x1, float y1, float x2, float y2, LinearColor color)
     {
-        prepare(textures.white(), BlendStyle::Normal, false, true, GL_LINES);
+        prepare(textures.white(), BlendStyle::Normal, false, true, false, GL_LINES);
         GLVertex a;
         a.x = x1 + 0.5f;
         a.y = y1 + 0.5f;

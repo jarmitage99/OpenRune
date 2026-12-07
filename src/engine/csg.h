@@ -3,6 +3,7 @@
 #include "engine/bsp.h"
 #include "engine/resources.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -27,6 +28,7 @@ namespace rune {
             int balance = 15;
             bool zones = true;
             bool optimizeGeometry = true;
+            const std::atomic<bool>* cancel = nullptr;
         };
 
         using Stats = bsp::Stats;

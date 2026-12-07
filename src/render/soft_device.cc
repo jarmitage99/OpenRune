@@ -633,11 +633,32 @@ namespace rune {
     {
     }
 
-    void SoftRenderDevice::beginScene(int, int, int)
+    void SoftRenderDevice::beginScene(int, int, int, OcclusionQuality, bool)
     {
     }
 
     void SoftRenderDevice::endScene(int, int, bool)
+    {
+    }
+
+    void SoftRenderDevice::beginOcclusion()
+    {
+    }
+
+    void SoftRenderDevice::setOcclusionSource(OcclusionSource)
+    {
+    }
+
+    void SoftRenderDevice::applyOcclusion(float, float, float, float)
+    {
+    }
+
+    bool SoftRenderDevice::captureSceneDepth(float, float)
+    {
+        return false;
+    }
+
+    void SoftRenderDevice::setSoft(float, float)
     {
     }
 
@@ -774,6 +795,10 @@ namespace rune {
     void SoftRenderDevice::setCulling(bool enabled)
     {
         culling = enabled;
+    }
+
+    void SoftRenderDevice::setWireframe(bool)
+    {
     }
 
     void SoftRenderDevice::setFrontFace(bool clockwise)
@@ -988,7 +1013,7 @@ namespace rune {
         return textures.white();
     }
 
-    void SoftRenderDevice::setTextureFiltering(float, bool)
+    void SoftRenderDevice::setTextureOptions(float, bool, float, bool)
     {
     }
 

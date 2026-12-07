@@ -282,6 +282,11 @@ namespace rune::compiler {
         }
         auto it = classes.find(Name::find(name));
         if (it == classes.end() || Name::find(name).none()) {
+            if (objects::isIntrinsicClassName(name)) {
+                UClass* intrinsic = objects::intrinsicClass(Name(std::string(name)));
+                add(intrinsic);
+                return intrinsic;
+            }
             return nullptr;
         }
         objects::ensureLoaded(it->second);
@@ -297,20 +302,6 @@ namespace rune::compiler {
         }
         objects::ensureLoaded(it->second);
         return it->second;
-    }
-
-    UObject* Lookup::findPackage(std::string_view name)
-    {
-        Name packageName = Name::find(name);
-        if (packageName.none()) {
-            return nullptr;
-        }
-        for (UObject* object : objects::all()) {
-            if (object && !object->destroyed && !object->outer && object->name == packageName) {
-                return object;
-            }
-        }
-        return nullptr;
     }
 
     UObject* Lookup::findObject(UClass* cls, std::string_view path)

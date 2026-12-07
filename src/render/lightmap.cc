@@ -528,9 +528,10 @@ namespace rune {
             }
         }
         if (fogTextures.empty() && !textures.empty()) {
+            fogTextures.resize(textures.size());
             std::vector<uint8_t> zeros(static_cast<size_t>(PageSize * PageSize * 4), 0);
-            for (size_t i = 0; i < textures.size(); i++) {
-                fogTextures.push_back(device.createLightmap(PageSize, zeros.data()));
+            for (uint32_t& id : fogTextures) {
+                id = device.createLightmap(PageSize, zeros.data());
             }
         }
         padPixels(bytes, width, height, fogPixels);

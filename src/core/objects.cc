@@ -32,6 +32,10 @@ namespace rune {
             std::unordered_set<Name> usedNames;
             std::vector<UObject*> deferredData;
             std::vector<std::string> loadMismatches;
+            std::unordered_map<UClass*, std::unique_ptr<uint8_t[]>> tombstones;
+            std::vector<std::function<void(const std::unordered_set<UObject*>&)>> collectHooks;
+            std::unordered_set<UObject*> scriptObjects;
+            size_t scriptObjectsKept = 0;
             bool bootstrapping = false;
             bool editorMode = false;
             UProperty* nameProperty = nullptr;
@@ -55,6 +59,18 @@ namespace rune {
                 c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             }
             return result;
+        }
+
+        const std::unordered_set<std::string>& engineIntrinsics()
+        {
+            static const std::unordered_set<std::string> names = { "primitive", "mesh", "lodmesh", "model", "polys", "level", "levelbase", "sound", "music", "palette", "font", "viewport", "client", "player", "netconnection", "netdriver", "engine", "renderbase", "renderdevice", "audiosubsystem", "skelmodel" };
+            return names;
+        }
+
+        const std::unordered_set<std::string>& editorIntrinsics()
+        {
+            static const std::unordered_set<std::string> names = { "transbuffer" };
+            return names;
         }
 
         const std::unordered_map<std::string, std::string>& intrinsicSupers()
@@ -90,9 +106,16 @@ namespace rune {
                 { "system", "Subsystem" },
                 { "language", "Object" },
                 { "viewport", "Player" },
-                { "netconnection", "Player" },
                 { "lodmesh", "Mesh" },
                 { "client", "Object" },
+                { "netconnection", "Player" },
+                { "netdriver", "Subsystem" },
+                { "audiosubsystem", "Subsystem" },
+                { "renderbase", "Subsystem" },
+                { "renderdevice", "Subsystem" },
+                { "mesh", "Primitive" },
+                { "model", "Primitive" },
+                { "level", "LevelBase" },
             };
             return supers;
         }
@@ -277,6 +300,20 @@ namespace rune {
         return 0;
     }
 
+    void Linker::rebind(int32_t ref, UObject* object)
+    {
+        exports.at(static_cast<size_t>(ref - 1)) = object;
+    }
+
+    void Linker::forget(const std::unordered_set<UObject*>& doomed)
+    {
+        for (UObject*& imported : imports) {
+            if (imported && doomed.count(imported)) {
+                imported = nullptr;
+            }
+        }
+    }
+
     UObject* Linker::object(int32_t ref)
     {
         if (ref == 0) {
@@ -411,12 +448,10 @@ namespace rune {
             for (const char* folder : folders) {
                 directories.push_back(gameRoot / folder);
             }
-            std::filesystem::path executable = config::executableDirectory();
-            if (!executable.empty()) {
-                directories.push_back(executable / "System");
+            std::filesystem::path user = config::userDirectory();
+            for (const char* folder : { "System", "Textures", "Sounds", "Music" }) {
+                directories.push_back(user / folder);
             }
-            std::filesystem::path userSystem = config::userDirectory() / "System";
-            directories.push_back(userSystem);
             for (const std::filesystem::path& directory : directories) {
                 if (!std::filesystem::is_directory(directory)) {
                     continue;
@@ -429,7 +464,7 @@ namespace rune {
                             known = true;
                         }
                     }
-                    if (known && directory == userSystem) {
+                    if (known && directory.parent_path() == user) {
                         reg.paths[lower(item.path().stem().string())] = item.path();
                     } else if (known) {
                         reg.paths.emplace(lower(item.path().stem().string()), item.path());
@@ -511,6 +546,16 @@ namespace rune {
             return result;
         }
 
+        void setPackageFile(Name packageName, const std::filesystem::path& path)
+        {
+            Registry& reg = registry();
+            if (path.empty()) {
+                reg.paths.erase(lower(packageName.str()));
+            } else {
+                reg.paths[lower(packageName.str())] = path;
+            }
+        }
+
         Linker* loadPackageFile(Name packageName, const std::filesystem::path& path, bool savedGame)
         {
             Registry& reg = registry();
@@ -521,6 +566,33 @@ namespace rune {
             reg.linkers.emplace(packageName, std::move(linker));
             result->packageObject = packageObject(packageName);
             return result;
+        }
+
+        Linker* loadPackageInto(UObject* outer, const std::filesystem::path& path)
+        {
+            Registry& reg = registry();
+            Name key(outer->pathName());
+            auto it = reg.linkers.find(key);
+            if (it != reg.linkers.end()) {
+                return it->second.get();
+            }
+            auto linker = std::make_unique<Linker>(key, std::make_unique<Package>(path));
+            Linker* result = linker.get();
+            result->packageObject = outer;
+            reg.linkers.emplace(key, std::move(linker));
+            return result;
+        }
+
+        void createExportsNamed(Name objectName)
+        {
+            for (auto& [packageName, linker] : registry().linkers) {
+                for (size_t i = 0; i < linker->file().exports().size(); i++) {
+                    int32_t ref = static_cast<int32_t>(i + 1);
+                    if (linker->name(linker->file().exportAt(ref).name) == objectName) {
+                        linker->object(ref);
+                    }
+                }
+            }
         }
 
         const std::vector<std::string>& loadMismatches()
@@ -634,6 +706,7 @@ namespace rune {
                     }
                 } catch (const std::exception& error) {
                     std::fprintf(stderr, "warning: failed loading %s: %s\n", object->fullName().c_str(), error.what());
+                    registry().loadMismatches.push_back(object->fullName() + " failed: " + error.what());
                 }
                 if (stackState != 0) {
                     UState* state = cast<UState>(linker.object(stackState));
@@ -713,7 +786,7 @@ namespace rune {
             reg.bootstrapping = true;
             Linker* core = loadPackage(Name("Core"));
             if (!core) {
-                throw std::runtime_error("Core package not found");
+                throw std::runtime_error("Core package not found. Copy the Rune game files into a game-data directory next to the executable, or set RUNE_GAME_DATA to their location.");
             }
             UClass* object = cast<UClass>(core->object(core->findExport(Name("Object"), Name("Class"), "")));
             ensureLoaded(object);
@@ -734,6 +807,12 @@ namespace rune {
                 return reg.classClassPtr;
             }
             return intrinsicClass(Name("Class"));
+        }
+
+        bool isIntrinsicClassName(std::string_view className)
+        {
+            std::string key = lower(className);
+            return engineIntrinsics().count(key) || editorIntrinsics().count(key) || intrinsicSupers().count(key);
         }
 
         bool isIntrinsic(const UObject* object)
@@ -758,9 +837,10 @@ namespace rune {
             cls->loaded = true;
             reg.intrinsics.emplace(className, cls);
             registerObject(cls);
-            static const std::unordered_set<std::string> engineIntrinsics = { "primitive", "mesh", "lodmesh", "model", "polys", "level", "levelbase", "sound", "music", "palette", "font", "viewport", "client", "player", "netconnection", "netdriver", "engine", "renderbase", "renderdevice", "audiosubsystem", "skelmodel" };
-            if (engineIntrinsics.count(lower(className.str()))) {
+            if (engineIntrinsics().count(lower(className.str()))) {
                 cls->outer = packageObject(Name("Engine"));
+            } else if (editorIntrinsics().count(lower(className.str()))) {
+                cls->outer = packageObject(Name("Editor"));
             } else {
                 Linker* core = findLinker(Name("Core"));
                 cls->outer = core ? core->packageObject : nullptr;
@@ -769,6 +849,16 @@ namespace rune {
             UClass* parent = nullptr;
             if (super != intrinsicSupers().end()) {
                 parent = findClass(super->second);
+                Name parentName(super->second);
+                for (size_t i = 0; !parent && i < reg.table.size(); i++) {
+                    UClass* candidate = cast<UClass>(reg.table[i]);
+                    if (candidate && !candidate->destroyed && candidate->name == parentName && candidate->outer && !candidate->outer->outer) {
+                        parent = candidate;
+                    }
+                }
+                if (!parent && isIntrinsicClassName(super->second)) {
+                    parent = intrinsicClass(parentName);
+                }
             } else {
                 parent = objectClass();
             }
@@ -800,13 +890,19 @@ namespace rune {
                 std::string packageName = text.substr(0, text.find('.'));
                 Name className(text.substr(dot + 1));
                 Linker* linker = loadPackage(Name(packageName));
-                if (!linker) {
-                    return nullptr;
-                }
-                int32_t ref = linker->findExport(className, Name("Class"), "*");
+                int32_t ref = linker ? linker->findExport(className, Name("Class"), "*") : 0;
                 if (ref == 0) {
                     auto it = registry().intrinsics.find(className);
-                    return it != registry().intrinsics.end() ? it->second : nullptr;
+                    if (linker && it != registry().intrinsics.end()) {
+                        return it->second;
+                    }
+                    for (UObject* object : registry().table) {
+                        UClass* live = object && !object->destroyed && object->name == className ? cast<UClass>(object) : nullptr;
+                        if (live && live->outermost()->name == Name(packageName)) {
+                            return live;
+                        }
+                    }
+                    return nullptr;
                 }
                 UClass* cls = cast<UClass>(linker->object(ref));
                 ensureLoaded(cls);
@@ -831,13 +927,26 @@ namespace rune {
             return nullptr;
         }
 
+        static UObject* findLiveObject(const std::string& text, UClass* cls)
+        {
+            Name packageName(text.substr(0, text.find('.')));
+            Name objectName(text.substr(text.rfind('.') + 1));
+            for (UObject* object : registry().table) {
+                if (object && !object->destroyed && object->outer && object->name == objectName && object->outermost()->name == packageName && (!cls || object->isA(cls))) {
+                    return object;
+                }
+            }
+            return nullptr;
+        }
+
         UObject* findObject(std::string_view path, UClass* cls)
         {
             std::string text(path);
             size_t dot = text.find('.');
             if (dot == std::string::npos) {
+                Name name(text);
                 for (UObject* object : registry().table) {
-                    if (object && object->name == Name(text) && (!cls || object->isA(cls))) {
+                    if (object && object->name == name && (!cls || object->isA(cls))) {
                         return object;
                     }
                 }
@@ -845,7 +954,7 @@ namespace rune {
             }
             Linker* linker = findLinker(Name(text.substr(0, dot)));
             if (!linker) {
-                return nullptr;
+                return findLiveObject(text, cls);
             }
             size_t last = text.rfind('.');
             std::string group = last > dot ? text.substr(dot + 1, last - dot - 1) : std::string();
@@ -861,6 +970,18 @@ namespace rune {
             UObject* object = linker->object(ref);
             ensureLoaded(object);
             if (cls && !object->isA(cls) && !className.none()) {
+                const Package& file = linker->file();
+                for (size_t i = 0; i < file.exports().size(); i++) {
+                    int32_t other = static_cast<int32_t>(i + 1);
+                    if (Name(file.nameAt(file.exports()[i].name)) != objectName || !iequals(file.groupOf(other), group)) {
+                        continue;
+                    }
+                    UObject* candidate = linker->object(other);
+                    ensureLoaded(candidate);
+                    if (candidate && candidate->isA(cls)) {
+                        return candidate;
+                    }
+                }
                 return nullptr;
             }
             return object;
@@ -951,6 +1072,226 @@ namespace rune {
                 object->destroyed = true;
                 destroyedObjects++;
             }
+        }
+
+        void releaseData(UObject* object)
+        {
+            if (!object || !object->destroyed || object->released || !object->data || !object->cls || !object->cls->defaultObject || !object->cls->defaultObject->data) {
+                return;
+            }
+            UClass* cls = object->cls;
+            std::unique_ptr<uint8_t[]>& tombstone = registry().tombstones[cls];
+            if (!tombstone) {
+                tombstone = std::make_unique<uint8_t[]>(std::max<size_t>(cls->size, 1));
+                cls->initValue(tombstone.get());
+                cls->copyValue(tombstone.get(), cls->defaultObject->data);
+            }
+            cls->destroyValue(object->data);
+            delete[] object->data;
+            object->data = tombstone.get();
+            object->released = true;
+            object->stateFrame.reset();
+        }
+
+        namespace {
+            void visitValue(const UProperty* property, uint8_t* address, const std::function<void(UObject*&)>& visit)
+            {
+                if (property->type == PropType::Object || property->type == PropType::Class) {
+                    visit(*reinterpret_cast<UObject**>(address));
+                } else if (property->type == PropType::Struct && property->structType) {
+                    visitReferences(property->structType->properties, address, visit);
+                } else if (property->type == PropType::Array && property->inner && property->inner->elementSize() > 0) {
+                    std::vector<uint8_t>& elements = *reinterpret_cast<std::vector<uint8_t>*>(address);
+                    size_t size = property->inner->elementSize();
+                    for (size_t at = 0; at + size <= elements.size(); at += size) {
+                        visitValue(property->inner, elements.data() + at, visit);
+                    }
+                } else if (property->type == PropType::FixedArray && property->inner) {
+                    for (int32_t i = 0; i < property->fixedCount; i++) {
+                        visitValue(property->inner, address + static_cast<size_t>(i) * property->inner->elementSize(), visit);
+                    }
+                }
+            }
+        }
+
+        void visitReferences(const std::vector<UProperty*>& properties, uint8_t* data, const std::function<void(UObject*&)>& visit)
+        {
+            for (const UProperty* property : properties) {
+                for (int32_t i = 0; i < property->arrayDim; i++) {
+                    visitValue(property, data + property->offset + static_cast<size_t>(i) * property->elementSize(), visit);
+                }
+            }
+        }
+
+        void onCollect(std::function<void(const std::unordered_set<UObject*>&)> hook)
+        {
+            registry().collectHooks.push_back(std::move(hook));
+        }
+
+        namespace {
+            void eraseObjects(const std::unordered_set<UObject*>& doomed)
+            {
+                Registry& reg = registry();
+                for (const auto& hook : reg.collectHooks) {
+                    hook(doomed);
+                }
+                auto forget = [&](UObject*& reference) {
+                    if (reference && doomed.count(reference)) {
+                        reference = nullptr;
+                    }
+                };
+                for (UObject* object : reg.table) {
+                    if (!object || doomed.count(object)) {
+                        continue;
+                    }
+                    if (object->data && object->cls) {
+                        visitReferences(object->cls->properties, object->data, forget);
+                    }
+                    UClass* cls = cast<UClass>(object);
+                    if (cls && cls->defaultObject && cls->defaultObject->data) {
+                        visitReferences(cls->properties, cls->defaultObject->data, forget);
+                    }
+                }
+                for (auto& [name, linker] : reg.linkers) {
+                    linker->forget(doomed);
+                }
+                for (const std::unique_ptr<Linker>& linker : reg.retired) {
+                    linker->forget(doomed);
+                }
+                std::erase_if(reg.pending, [&](UObject* object) {
+                    return doomed.count(object) != 0;
+                });
+                std::erase_if(reg.deferredData, [&](UObject* object) {
+                    return doomed.count(object) != 0;
+                });
+                std::erase_if(reg.scriptObjects, [&](UObject* object) {
+                    return doomed.count(object) != 0;
+                });
+                for (UObject*& slot : reg.table) {
+                    if (slot && doomed.count(slot)) {
+                        slot = nullptr;
+                    }
+                }
+                std::vector<UField*> fields;
+                for (UObject* object : doomed) {
+                    UField* field = cast<UField>(object);
+                    if (field) {
+                        fields.push_back(field);
+                    } else {
+                        delete object;
+                    }
+                }
+                for (UField* field : fields) {
+                    UClass* cls = cast<UClass>(field);
+                    if (!cls) {
+                        continue;
+                    }
+                    if (doomed.count(cls->defaultObject)) {
+                        cls->defaultObject = nullptr;
+                    }
+                    auto tombstone = reg.tombstones.find(cls);
+                    if (tombstone != reg.tombstones.end()) {
+                        cls->destroyValue(tombstone->second.get());
+                        reg.tombstones.erase(tombstone);
+                    }
+                }
+                for (UField* field : fields) {
+                    delete field;
+                }
+            }
+        }
+
+        void trackScriptObject(UObject* object)
+        {
+            registry().scriptObjects.insert(object);
+        }
+
+        size_t trackedScriptObjects()
+        {
+            return registry().scriptObjects.size();
+        }
+
+        bool scriptObjectsDue(size_t minimum)
+        {
+            Registry& reg = registry();
+            return reg.scriptObjects.size() >= std::max(minimum, reg.scriptObjectsKept * 2);
+        }
+
+        size_t collectScriptObjects()
+        {
+            Registry& reg = registry();
+            std::unordered_set<UObject*> reachable;
+            std::vector<UObject*> pending;
+            auto reach = [&](UObject*& reference) {
+                if (reference && reg.scriptObjects.count(reference) && reachable.insert(reference).second) {
+                    pending.push_back(reference);
+                }
+            };
+            auto scan = [&](UObject* object) {
+                UObject* outer = object->outer;
+                reach(outer);
+                if (object->data && object->cls) {
+                    visitReferences(object->cls->properties, object->data, reach);
+                }
+            };
+            for (UObject* object : reg.table) {
+                if (object && !reg.scriptObjects.count(object)) {
+                    scan(object);
+                }
+            }
+            while (!pending.empty()) {
+                UObject* object = pending.back();
+                pending.pop_back();
+                scan(object);
+            }
+            std::unordered_set<UObject*> doomed;
+            for (UObject* object : reg.scriptObjects) {
+                if (!reachable.count(object)) {
+                    doomed.insert(object);
+                }
+            }
+            reg.scriptObjects = std::move(reachable);
+            reg.scriptObjectsKept = reg.scriptObjects.size();
+            eraseObjects(doomed);
+            return doomed.size();
+        }
+
+        size_t collectPackage(Name packageName)
+        {
+            Registry& reg = registry();
+            if (reg.linkers.count(packageName)) {
+                return 0;
+            }
+            std::unordered_set<UObject*> packages;
+            for (const std::unique_ptr<Linker>& linker : reg.retired) {
+                if (linker->packageName == packageName && linker->packageObject) {
+                    packages.insert(linker->packageObject);
+                }
+            }
+            if (packages.empty()) {
+                return 0;
+            }
+            std::unordered_set<UObject*> doomed;
+            bool grew = true;
+            while (grew) {
+                grew = false;
+                for (UObject* object : reg.table) {
+                    if (!object || doomed.count(object)) {
+                        continue;
+                    }
+                    UField* field = cast<UField>(object);
+                    bool lost = packages.count(object->outermost()) || doomed.count(object->cls) || doomed.count(object->outer) || (field && doomed.count(field->superField));
+                    if (lost) {
+                        doomed.insert(object);
+                        grew = true;
+                    }
+                }
+            }
+            std::erase_if(reg.retired, [&](const std::unique_ptr<Linker>& linker) {
+                return linker->packageName == packageName;
+            });
+            eraseObjects(doomed);
+            return doomed.size();
         }
 
         uint64_t destroyCount()

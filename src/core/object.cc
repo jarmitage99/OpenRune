@@ -293,6 +293,9 @@ namespace rune {
 
     UObject::~UObject()
     {
+        if (released) {
+            return;
+        }
         if (data && cls) {
             cls->destroyValue(data);
         }
@@ -674,6 +677,7 @@ namespace rune {
             if (UFunction* function = cast<UFunction>(child)) {
                 function->link();
                 vtable[function->name] = function;
+                function->scriptOverride = vm::findOverride(this, function->name);
             }
         }
         for (UField* child = children; child; child = child->next) {
@@ -685,6 +689,16 @@ namespace rune {
                 state->linkState();
                 states[state->name] = state;
             }
+        }
+        autoState = nullptr;
+        for (UField* child = children; child && !autoState; child = child->next) {
+            UState* state = cast<UState>(child);
+            if (state && !cast<UFunction>(child) && (state->stateFlags & STATE_Auto)) {
+                autoState = findState(state->name);
+            }
+        }
+        if (!autoState && parent && parent->autoState) {
+            autoState = findState(parent->autoState->name);
         }
         for (UField* child = children; child; child = child->next) {
             if (UStruct* structType = cast<UStruct>(child)) {

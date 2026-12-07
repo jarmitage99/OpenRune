@@ -446,7 +446,7 @@ namespace rune {
             }
         }
 
-        Stats rebuild(ULevel* level, const std::unordered_set<UObject*>* selected)
+        Stats rebuild(ULevel* level, const std::unordered_set<UObject*>* selected, const std::atomic<bool>* cancel)
         {
             Stats stats;
             if (!level || !level->model) {
@@ -529,6 +529,10 @@ namespace rune {
                 if (!doLight) {
                     continue;
                 }
+                if (cancel && cancel->load()) {
+                    stats.cancelled = true;
+                    return stats;
+                }
                 actor::bNoDelete(a) = 1;
                 stats.lights++;
                 Vector location = actor::Location(a);
@@ -563,6 +567,10 @@ namespace rune {
                 BspSurf& surf = model.surfs[surfIndex];
                 if (surf.lightMap == -1) {
                     continue;
+                }
+                if (cancel && cancel->load()) {
+                    stats.cancelled = true;
+                    return stats;
                 }
                 LightMapIndex& index = model.lightMaps[static_cast<size_t>(surf.lightMap)];
                 Vector base = model.points[static_cast<size_t>(surf.pBase)];
@@ -599,6 +607,10 @@ namespace rune {
                 UModel* brush = cast<UModel>(actor::Brush(mover));
                 if (!brush || !brush->polys) {
                     continue;
+                }
+                if (cancel && cancel->load()) {
+                    stats.cancelled = true;
+                    return stats;
                 }
                 uint8_t key = static_cast<uint8_t>(std::clamp<int>(mover::BrushRaytraceKey(mover), 0, 7));
                 mover::BrushRaytraceKey(mover) = key;

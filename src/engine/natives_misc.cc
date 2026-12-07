@@ -5,6 +5,7 @@
 #include "engine/canvas_hooks.h"
 #include "engine/console.h"
 #include "engine/net.h"
+#include "engine/net_socket.h"
 #include "engine/resources.h"
 #include "engine/world.h"
 
@@ -484,9 +485,9 @@ namespace rune {
         void nativeGetAddressURL(UObject*, Frame& stack, void* result)
         {
             vm::finish(stack);
-            net::Driver* driver = net::active();
-            if (driver && driver->server()) {
-                vm::ret<std::string>(result, net::ipText(net::localIp()) + ":" + std::to_string(driver->port()));
+            World* world = World::current;
+            if (world && world->net && world->net->server) {
+                vm::ret<std::string>(result, net::ipText(net::localIp()) + ":" + std::to_string(world->netPort));
                 return;
             }
             std::string port = config::system().get("URL", "Port").value_or("7777");
@@ -815,19 +816,14 @@ namespace rune {
         void nativePlayerNetworkAddress(UObject* self, Frame& stack, void* result)
         {
             vm::finish(stack);
-            std::string address;
-            net::Driver* driver = net::active();
-            net::Connection* connection = driver && driver->server() ? driver->connectionOf(self) : nullptr;
-            if (connection) {
-                address = net::ipText(connection->address.ip) + ":" + std::to_string(connection->address.port);
-            }
-            vm::ret<std::string>(result, address);
+            World* world = World::current;
+            vm::ret<std::string>(result, world && world->net ? world->net->playerAddress(self) : std::string());
         }
 
         void nativeNetworkNumber(UObject*, Frame& stack, void* result)
         {
             vm::finish(stack);
-            vm::ret<std::string>(result, net::active() ? net::ipText(net::localIp()) : std::string());
+            vm::ret<std::string>(result, World::current && World::current->net ? net::ipText(net::localIp()) : std::string());
         }
 
         void nativeTransformPoint(UObject* self, Frame& stack, void*)

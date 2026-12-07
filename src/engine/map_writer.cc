@@ -3,7 +3,6 @@
 #include "core/objects.h"
 #include "engine/actor.h"
 #include "engine/props_engine.h"
-#include "engine/resources.h"
 
 #include <algorithm>
 #include <deque>
@@ -89,6 +88,7 @@ namespace rune {
                     visit(model->polys);
                     for (const BspSurf& surf : model->surfs) {
                         visit(surf.actor);
+                        visit(surf.texture);
                     }
                     for (const ZoneProperties& zone : model->zones) {
                         visit(zone.zoneActor);
@@ -99,6 +99,7 @@ namespace rune {
                 } else if (UPolys* polys = cast<UPolys>(object)) {
                     for (const Poly& poly : polys->polys) {
                         visit(poly.actor);
+                        visit(poly.texture);
                     }
                 }
             }
@@ -111,30 +112,6 @@ namespace rune {
             writer.f32(primitive.sphere.y);
             writer.f32(primitive.sphere.z);
             writer.f32(primitive.sphere.w);
-        }
-
-        void writeMips(PackageWriter& package, const std::vector<TextureMip>& mips, Writer& writer)
-        {
-            writer.u8(static_cast<uint8_t>(mips.size()));
-            for (const TextureMip& mip : mips) {
-                size_t skip = package.beginLazyArray(writer);
-                writer.index(static_cast<int32_t>(mip.data.size()));
-                writer.bytes(mip.data.data(), mip.data.size());
-                package.endLazyArray(writer, skip);
-                writer.u32(mip.width);
-                writer.u32(mip.height);
-                writer.u8(mip.ubits);
-                writer.u8(mip.vbits);
-            }
-        }
-
-        void writeTexture(PackageWriter& package, UTexture& texture, Writer& writer)
-        {
-            writeMips(package, texture.mips, writer);
-            uint8_t* hasComp = texture.propertyAddress(Name("bHasComp"));
-            if (hasComp && *reinterpret_cast<uint32_t*>(hasComp)) {
-                writeMips(package, texture.compressedMips, writer);
-            }
         }
 
         void writeModel(PackageWriter& package, const UModel& model, Writer& writer)
@@ -255,6 +232,30 @@ namespace rune {
                 writer.index(poly.brushPoly);
                 writer.i16(poly.panU);
                 writer.i16(poly.panV);
+            }
+        }
+
+        void writeMips(PackageWriter& package, const std::vector<TextureMip>& mips, Writer& writer)
+        {
+            writer.u8(static_cast<uint8_t>(mips.size()));
+            for (const TextureMip& mip : mips) {
+                size_t skip = package.beginLazyArray(writer);
+                writer.index(static_cast<int32_t>(mip.data.size()));
+                writer.bytes(mip.data.data(), mip.data.size());
+                package.endLazyArray(writer, skip);
+                writer.u32(mip.width);
+                writer.u32(mip.height);
+                writer.u8(mip.ubits);
+                writer.u8(mip.vbits);
+            }
+        }
+
+        void writeTexture(PackageWriter& package, const UTexture& texture, Writer& writer)
+        {
+            writeMips(package, texture.mips, writer);
+            uint8_t* hasComp = texture.propertyAddress(Name("bHasComp"));
+            if (hasComp && *reinterpret_cast<uint32_t*>(hasComp)) {
+                writeMips(package, texture.compressedMips, writer);
             }
         }
 

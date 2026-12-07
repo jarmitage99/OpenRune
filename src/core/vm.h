@@ -47,6 +47,9 @@ namespace rune {
         constexpr uint8_t EX_IteratorPop = 0x30;
         constexpr uint8_t EX_IteratorNext = 0x31;
 
+        void registerOverride(std::string_view className, std::string_view functionName, NativeFunction function);
+        void registerInheritedOverride(std::string_view className, std::string_view functionName, NativeFunction function);
+        NativeFunction findOverride(const UClass* cls, Name functionName);
         NativeFunction bindNative(UFunction* function);
         void registerNative(int32_t index, NativeFunction function);
         void registerNative(std::string_view className, std::string_view functionName, NativeFunction function);
@@ -69,7 +72,6 @@ namespace rune {
         CriticalHandler setCriticalHandler(CriticalHandler handler);
         void critical(const Frame& frame, const std::string& message);
         void resetRunaway();
-        void fatal(const std::string& message);
         uint32_t assertionFailures();
 
         template <typename T>
@@ -147,6 +149,7 @@ namespace rune {
             Call& r(const Rotator& value);
             Call& skip();
             void run();
+            void runScript();
             uint8_t* parameter(size_t index);
             uint8_t* returnValue();
 

@@ -46,12 +46,15 @@ namespace rune::compiler::detail {
                 return buffer;
             }
             if (isAlnum(*buffer)) {
-                while (isAlnum(*buffer) || *buffer == '_' || *buffer == '-' || (dottedNames && *buffer == '.')) {
+                while (isAlnum(*buffer) || *buffer == '_' || *buffer == '-' || (dottedNames && (*buffer == '.' || *buffer == '(' || *buffer == ')'))) {
                     out += *buffer++;
                 }
                 return buffer;
             }
-            return nullptr;
+            if (*buffer) {
+                out += *buffer;
+            }
+            return buffer;
         }
 
         const char* importText(Lookup& lookup, UProperty* property, const char* buffer, uint8_t* data);

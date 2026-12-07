@@ -3,9 +3,11 @@
 #include "engine/resources.h"
 #include "render/procedural.h"
 #include "render/render_device.h"
+#include "render/texture_replacement.h"
 
 #include <cstdint>
 #include <unordered_map>
+#include <vector>
 
 namespace rune {
     struct TextureAnimation {
@@ -17,7 +19,8 @@ namespace rune {
 
     class TextureCache {
     public:
-        static UTexture* advance(UTexture* head, TextureAnimation& animation, double now);
+        static UTexture* advance(UTexture* head, TextureAnimation& animation, double now, float constantRate = 0.0f);
+        static const std::vector<TextureMip>& uploadMips(const UTexture* texture, bool highDetail);
 
         TextureCache();
         ~TextureCache();
@@ -30,21 +33,30 @@ namespace rune {
         const GLTextureInfo* getMasked(UTexture* texture);
         uint32_t white();
         void clear();
+        void resetProcedural(UTexture* texture);
         void setFiltering(float newAnisotropy, bool newTrilinear);
+        void setConstantRate(float rate);
+        void setHighDetail(bool enabled);
 
     private:
         bool upload(UTexture* texture, GLTextureInfo& info, bool masked);
+        bool uploadReplacement(UTexture* texture, GLTextureInfo& info);
+        GLTextureInfo& uploadDynamic(UTexture* texture, const std::vector<uint8_t>& rgba, uint32_t width, uint32_t height);
 
         std::unordered_map<UTexture*, GLTextureInfo> textures;
         std::unordered_map<UTexture*, GLTextureInfo> maskedTextures;
         std::unordered_map<UTexture*, TextureAnimation> animations;
         std::unordered_map<UTexture*, uint64_t> proceduralFrames;
         ProceduralTextures procedural;
+        std::vector<uint8_t> proceduralPixels;
+        TextureReplacements replacements;
         uint32_t whiteTexture = 0;
         double time = 0;
         uint64_t frame = 0;
         float anisotropy = 1;
         float maxAnisotropy = 1;
         bool trilinear = false;
+        float constantRate = 0;
+        bool highDetail = false;
     };
 }

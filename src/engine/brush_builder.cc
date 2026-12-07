@@ -278,15 +278,20 @@ namespace rune {
                 registerNatives();
                 registered = true;
             }
-            if (!objects::loadPackage(Name("Editor"))) {
+            Linker* linker = objects::loadPackage(Name("Editor"));
+            if (!linker) {
                 return result;
             }
             objects::flushLoads();
             UClass* base = objects::findClass("Editor.BrushBuilder");
-            const char* names[] = { "CubeBuilder", "CylinderBuilder", "ConeBuilder", "SheetBuilder", "TetrahedronBuilder" };
-            for (const char* name : names) {
-                UClass* cls = objects::findClass(std::string("Editor.") + name);
-                if (cls && base && cls->isChildOf(base)) {
+            const Package& file = linker->file();
+            for (size_t i = 0; i < file.exports().size(); i++) {
+                int32_t ref = static_cast<int32_t>(i + 1);
+                if (file.classOf(ref) != "Class") {
+                    continue;
+                }
+                UClass* cls = objects::findClass("Editor." + file.objectName(ref));
+                if (cls && base && cls != base && cls->isChildOf(base)) {
                     result.push_back(cls);
                 }
             }

@@ -30,8 +30,8 @@ namespace rune {
         std::function<std::string()> resolutionsHook;
         std::function<void(int, int)> setResHook;
         std::function<void()> toggleFullscreenHook;
-        std::function<std::string()> currentWindowModeHook;
-        std::function<bool(const std::string&)> setWindowModeHook;
+        std::function<void()> endFullscreenHook;
+        std::function<void()> reconnectHook;
         std::function<void()> screenshotHook;
         std::function<void()> paintProgressHook;
         std::function<void()> changeVideoHook;
@@ -306,17 +306,6 @@ namespace rune {
 
             std::optional<std::string> viewportCommand(const std::string& word, const std::string& rest)
             {
-                if (iequals(word, "GetWindowMode")) {
-                    return currentWindowModeHook ? currentWindowModeHook() : std::string("windowed");
-                }
-                if (iequals(word, "SetWindowMode")) {
-                    for (const char* mode : { "windowed", "borderless", "fullscreen" }) {
-                        if (iequals(rest, mode)) {
-                            return setWindowModeHook && setWindowModeHook(mode) ? std::string() : std::string("Cannot change window mode");
-                        }
-                    }
-                    return "Expected windowed, borderless or fullscreen";
-                }
                 if (iequals(word, "GetCurrentRes")) {
                     if (currentResHook) {
                         return currentResHook();
@@ -343,6 +332,12 @@ namespace rune {
                 if (iequals(word, "ToggleFullscreen")) {
                     if (toggleFullscreenHook) {
                         toggleFullscreenHook();
+                    }
+                    return std::string();
+                }
+                if (iequals(word, "EndFullscreen")) {
+                    if (endFullscreenHook) {
+                        endFullscreenHook();
                     }
                     return std::string();
                 }
@@ -386,7 +381,7 @@ namespace rune {
                 return std::nullopt;
             }
 
-            std::optional<std::string> engineCommand(const std::string& word, const std::string& rest)
+            std::optional<std::string> engineCommand(const std::string& word, const std::string& rest, UObject* context)
             {
                 World* world = World::current;
                 if (iequals(word, "open") || iequals(word, "start")) {
@@ -405,8 +400,23 @@ namespace rune {
                     }
                     return std::string();
                 }
-                if (iequals(word, "GETPING") || iequals(word, "GETLOSS")) {
-                    return "0";
+                if (iequals(word, "GETPING")) {
+                    return std::to_string(world && world->net && context ? world->net->playerPing(context) : 0);
+                }
+                if (iequals(word, "GETLOSS")) {
+                    return std::to_string(world && world->net && context ? world->net->playerLoss(context) : 0);
+                }
+                if (iequals(word, "disconnect")) {
+                    if (openMapHook) {
+                        openMapHook(config::system().get("URL", "LocalMap").value_or("Entry"), TRAVEL_Absolute);
+                    }
+                    return std::string();
+                }
+                if (iequals(word, "reconnect")) {
+                    if (reconnectHook) {
+                        reconnectHook();
+                    }
+                    return std::string();
                 }
                 if (iequals(word, "FLUSH")) {
                     return std::string();
@@ -698,7 +708,7 @@ namespace rune {
                     return output;
                 }
             }
-            if (std::optional<std::string> engineOutput = engineCommand(word, rest)) {
+            if (std::optional<std::string> engineOutput = engineCommand(word, rest, context)) {
                 return *engineOutput;
             }
             std::fprintf(stderr, "unrecognized command: %s\n", command.c_str());
@@ -715,7 +725,7 @@ namespace rune {
             if (word.empty()) {
                 return {};
             }
-            return engineCommand(word, rest).value_or(std::string());
+            return engineCommand(word, rest, nullptr).value_or(std::string());
         }
 
         void loadBindings()

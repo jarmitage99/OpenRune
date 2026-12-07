@@ -20,14 +20,9 @@ namespace rune {
         using vm::ret;
         using vm::retBool;
 
-        int32_t toInt(float value)
-        {
-            return static_cast<int32_t>(value);
-        }
-
         Rotator scaleRotator(const Rotator& r, float s)
         {
-            return { toInt(static_cast<float>(r.pitch) * s), toInt(static_cast<float>(r.yaw) * s), toInt(static_cast<float>(r.roll) * s) };
+            return { floatToInt(static_cast<float>(r.pitch) * s), floatToInt(static_cast<float>(r.yaw) * s), floatToInt(static_cast<float>(r.roll) * s) };
         }
 
         int32_t normalizeAxis(int32_t value)
@@ -169,7 +164,7 @@ namespace rune {
                 int32_t* a = getRef<int32_t>(s);
                 float b = get<float>(s);
                 finish(s);
-                *a = toInt(static_cast<float>(*a) * b);
+                *a = floatToInt(static_cast<float>(*a) * b);
                 ret<int32_t>(r, *a);
             });
             registerNative(160, [](UObject*, Frame& s, void* r) {

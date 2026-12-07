@@ -110,6 +110,7 @@ namespace rune {
         int32_t exportRef = 0;
         bool loaded = true;
         bool destroyed = false;
+        bool released = false;
         bool singular = false;
         std::unique_ptr<StateFrame> stateFrame;
     };
@@ -189,6 +190,7 @@ namespace rune {
         std::vector<UProperty*> params;
         UProperty* returnParm = nullptr;
         NativeFunction native = nullptr;
+        NativeFunction scriptOverride = nullptr;
         std::vector<uint8_t> stub;
     };
 
@@ -229,6 +231,7 @@ namespace rune {
         UObject* defaultObject = nullptr;
         std::unordered_map<Name, UFunction*> vtable;
         std::unordered_map<Name, UState*> states;
+        UState* autoState = nullptr;
         std::vector<UClass*> nativeChain;
         size_t defaultsOffset = 0;
     };

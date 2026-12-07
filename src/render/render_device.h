@@ -49,7 +49,7 @@ namespace rune {
     constexpr int32_t SHADER_Detail = 32;
     constexpr int32_t SHADER_Fog = 64;
     constexpr int32_t SHADER_Surface = 128;
-    constexpr size_t MaxDynamicLights = 8;
+    constexpr size_t MaxDynamicLights = 32;
 
     enum class BlendMode : uint8_t {
         Opaque,
@@ -82,6 +82,19 @@ namespace rune {
         Always,
     };
 
+    enum class OcclusionQuality : uint8_t {
+        Off,
+        Low,
+        Medium,
+        High,
+    };
+
+    enum class OcclusionSource : uint8_t {
+        None,
+        World,
+        Mesh,
+    };
+
     class RenderDevice {
     public:
         virtual ~RenderDevice() = default;
@@ -95,8 +108,13 @@ namespace rune {
         virtual void bindGammaTarget(int width, int height) = 0;
         virtual void resolveGamma(int width, int height, float exponent) = 0;
         virtual void applyGamma(int width, int height, float exponent) = 0;
-        virtual void beginScene(int width, int height, int samples) = 0;
+        virtual void beginScene(int width, int height, int samples, OcclusionQuality ambientOcclusion, bool softParticles) = 0;
         virtual void endScene(int width, int height, bool fxaa) = 0;
+        virtual void beginOcclusion() = 0;
+        virtual void setOcclusionSource(OcclusionSource source) = 0;
+        virtual void applyOcclusion(float nearPlane, float farPlane, float tanHalfWidth, float tanHalfHeight) = 0;
+        virtual bool captureSceneDepth(float nearPlane, float farPlane) = 0;
+        virtual void setSoft(float distance, float neutral) = 0;
         virtual void readPixels(int width, int height, uint8_t* rgba) = 0;
 
         virtual void setViewport(int x, int y, int width, int height) = 0;
@@ -110,6 +128,7 @@ namespace rune {
         virtual void setDepthRange(float nearValue, float farValue) = 0;
         virtual void setColorWrite(bool enabled) = 0;
         virtual void setCulling(bool enabled) = 0;
+        virtual void setWireframe(bool enabled) = 0;
         virtual void setFrontFace(bool clockwise) = 0;
         virtual void setPolygonOffset(bool enabled, float factor, float units) = 0;
         virtual void setBlend(BlendMode mode) = 0;
@@ -147,7 +166,7 @@ namespace rune {
         virtual const GLTextureInfo* texture(UTexture* texture) = 0;
         virtual const GLTextureInfo* maskedTexture(UTexture* texture) = 0;
         virtual uint32_t whiteTexture() = 0;
-        virtual void setTextureFiltering(float anisotropy, bool trilinear) = 0;
+        virtual void setTextureOptions(float anisotropy, bool trilinear, float rate, bool highDetail) = 0;
         virtual void clearTextures() = 0;
 
         virtual uint32_t createLightmap(int32_t size, const uint8_t* rgba) = 0;

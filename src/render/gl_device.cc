@@ -60,9 +60,71 @@ namespace rune {
         gammaPass->apply(width, height, exponent);
     }
 
-    void GLRenderDevice::beginScene(int width, int height, int samples)
+    void GLRenderDevice::beginScene(int width, int height, int samples, OcclusionQuality ambientOcclusion, bool softParticles)
     {
-        scenePass->begin(width, height, samples);
+        bool occluding = ambientOcclusion != OcclusionQuality::Off;
+        if (occluding && !occlusionPass) {
+            occlusionPass = std::make_unique<OcclusionPass>();
+        }
+        if (!occluding && occlusionPass) {
+            occlusionPass->release();
+        }
+        sceneWidth = width;
+        sceneHeight = height;
+        occlusionQuality = ambientOcclusion;
+        scenePass->begin(width, height, samples, occluding, softParticles);
+    }
+
+    void GLRenderDevice::beginOcclusion()
+    {
+        scenePass->clearMask();
+    }
+
+    void GLRenderDevice::setOcclusionSource(OcclusionSource source)
+    {
+        switch (source) {
+        case OcclusionSource::None:
+            shader->setOcclusion(0.0f);
+            break;
+        case OcclusionSource::World:
+            shader->setOcclusion(0.25f);
+            break;
+        case OcclusionSource::Mesh:
+            shader->setOcclusion(1.0f);
+            break;
+        }
+    }
+
+    void GLRenderDevice::applyOcclusion(float nearPlane, float farPlane, float tanHalfWidth, float tanHalfHeight)
+    {
+        if (!scenePass->occluding()) {
+            return;
+        }
+        occlusionPass->apply(scenePass->sceneFramebuffer(), scenePass->sceneDepth(), scenePass->sceneMask(), sceneWidth, sceneHeight, occlusionQuality, nearPlane, farPlane, tanHalfWidth, tanHalfHeight);
+    }
+
+    bool GLRenderDevice::captureSceneDepth(float nearPlane, float farPlane)
+    {
+        uint32_t depth = scenePass->copyDepth(sceneWidth, sceneHeight);
+        if (!depth) {
+            return false;
+        }
+        shader->setSoftDepth(depth, nearPlane, farPlane);
+        return true;
+    }
+
+    void GLRenderDevice::setSoft(float distance, float neutral)
+    {
+        shader->setSoft(distance, neutral);
+    }
+
+    void GLRenderDevice::setWireframe(bool enabled)
+    {
+#ifndef __EMSCRIPTEN__
+        glPolygonMode(GL_FRONT_AND_BACK, enabled ? GL_LINE : GL_FILL);
+#else
+        static_cast<void>(enabled);
+#endif
     }
 
     void GLRenderDevice::endScene(int width, int height, bool fxaa)
@@ -185,6 +247,7 @@ namespace rune {
     void GLRenderDevice::setBlend(BlendMode mode)
     {
         shader->setBlend(mode);
+        scenePass->setMaskWrites(mode == BlendMode::Opaque || mode == BlendMode::Masked);
     }
 
     void GLRenderDevice::setClipPlanes(const float* planes, int32_t count)
@@ -365,9 +428,11 @@ namespace rune {
         return textures->white();
     }
 
-    void GLRenderDevice::setTextureFiltering(float anisotropy, bool trilinear)
+    void GLRenderDevice::setTextureOptions(float anisotropy, bool trilinear, float rate, bool highDetail)
     {
+        textures->setHighDetail(highDetail);
         textures->setFiltering(anisotropy, trilinear);
+        textures->setConstantRate(rate);
     }
 
     void GLRenderDevice::clearTextures()

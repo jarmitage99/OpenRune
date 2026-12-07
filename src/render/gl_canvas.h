@@ -25,7 +25,7 @@ namespace rune {
         void drawImage(const uint8_t* rgba, int imageWidth, int imageHeight, float x, float y, float w, float h) override;
 
     private:
-        void prepare(uint32_t texture, BlendStyle style, bool masked, bool smooth, uint32_t primitive);
+        void prepare(uint32_t texture, BlendStyle style, bool masked, bool smooth, bool clamped, uint32_t primitive);
         void pushQuad(float x, float y, float w, float h, float u0, float v0, float u1, float v1, LinearColor color);
 
         UberShader& shader;
@@ -39,9 +39,11 @@ namespace rune {
         BlendStyle currentStyle = BlendStyle::Normal;
         bool currentMasked = false;
         bool currentSmooth = true;
+        bool currentClamped = false;
         uint32_t currentPrimitive = 0;
         uint32_t nearestSampler = 0;
         uint32_t imageTexture = 0;
         int imageSize[2] = {};
+        uint32_t clampedSampler = 0;
     };
 }

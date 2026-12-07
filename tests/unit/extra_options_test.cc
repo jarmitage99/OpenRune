@@ -8,6 +8,7 @@
 #include "engine/props_engine.h"
 #include "engine/package.h"
 #include "engine/resources.h"
+#include "engine/video_options.h"
 #include "engine/world.h"
 #include "video_fixture.h"
 
@@ -17,6 +18,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <map>
+#include <random>
 #include <memory>
 #include <set>
 #include <tuple>
@@ -161,59 +163,6 @@ TEST_CASE("script New creates the replacement registered for a class", "[data]")
     CHECK(floatProperty(replaced, "WinWidth") == 100);
 }
 
-TEST_CASE("compiled and bundled RuneExtra packages add an Extra button beside the options buttons", "[data]")
-{
-    const char* xdg = std::getenv("XDG_DATA_HOME");
-    REQUIRE(xdg != nullptr);
-    std::filesystem::path home = std::filesystem::path(xdg) / "rune-extra";
-    std::filesystem::remove_all(home);
-    std::filesystem::path output = home / "RuneExtra.u";
-    SECTION("compile from sources")
-    {
-        std::string command = "XDG_DATA_HOME=\"" + home.string() + "\" \"" UCC_PATH "\" makepackage RuneExtra \"" RUNE_SOURCE_DIR "/src/script/RuneExtra/Classes\" \"" + output.string() + "\" > /dev/null 2>&1";
-        REQUIRE(std::system(command.c_str()) == 0);
-    }
-    SECTION("use the release bundle")
-    {
-        output = RUNE_SOURCE_DIR "/src/script/RuneExtra/Prebuilt/RuneExtra.u";
-    }
-    REQUIRE(std::filesystem::exists(output));
-
-    rune::engine::initialize(RUNE_GAME_DATA);
-    rune::objects::unloadPackage(rune::Name("RuneExtra"));
-    REQUIRE(rune::objects::loadPackageFile(rune::Name("RuneExtra"), output, false) != nullptr);
-    rune::UClass* top = rune::objects::findClass("RuneExtra.RuneExtraOptionsTop");
-    rune::UClass* original = rune::objects::findClass("RMenu.RuneMenuOptionsTop");
-    rune::UClass* page = rune::objects::findClass("RuneExtra.RuneExtraOptionsClientWindow");
-    REQUIRE(top != nullptr);
-    REQUIRE(original != nullptr);
-    REQUIRE(page != nullptr);
-    CHECK(top->isChildOf(original));
-    CHECK(page->findProperty(rune::Name("bLargeText")) != nullptr);
-
-    rune::UObject* menu = rune::objects::newObject(top, rune::objects::packageObject(rune::Name("Transient")), rune::Name(), 0);
-    REQUIRE(menu != nullptr);
-    rune::vm::Call created(menu, rune::Name("Created"));
-    REQUIRE(created.valid());
-    created.run();
-    rune::UObject* extra = objectProperty(menu, "ExtraButton");
-    rune::UObject* controls = objectProperty(menu, "ControlsButton");
-    rune::UObject* input = objectProperty(menu, "InputButton");
-    REQUIRE(extra != nullptr);
-    REQUIRE(controls != nullptr);
-    REQUIRE(input != nullptr);
-    CHECK(floatProperty(controls, "WinLeft") == 10);
-    CHECK(floatProperty(input, "WinLeft") == 150);
-    CHECK(floatProperty(extra, "WinLeft") == 290);
-    CHECK(floatProperty(extra, "WinTop") == 60);
-
-    rune::objects::replaceClass(original, top);
-    REQUIRE(rune::objects::replacementClass(original) == top);
-    rune::objects::unloadPackage(rune::Name("RuneExtra"));
-    CHECK(rune::objects::replacementClass(original) == original);
-    std::filesystem::remove_all(home);
-}
-
 TEST_CASE("the HUD draws its message text at the large text scale and leaves the scale at one afterwards", "[data]")
 {
     rune::engine::initialize(RUNE_GAME_DATA);
@@ -284,30 +233,17 @@ TEST_CASE("the HUD draws its message text at the large text scale and leaves the
     rune::objects::unloadPackage(rune::Name("RagnarVillage2"));
 }
 
-TEST_CASE("the extra HUD keeps subtitles above the bloodlust bar only where the original would overlap it", "[data]")
+TEST_CASE("the HUD keeps subtitles above the bloodlust bar only where they would overlap it", "[data]")
 {
-    const char* xdg = std::getenv("XDG_DATA_HOME");
-    REQUIRE(xdg != nullptr);
-    std::filesystem::path home = std::filesystem::path(xdg) / "rune-extra-hud";
-    std::filesystem::remove_all(home);
-    std::filesystem::path output = home / "RuneExtra.u";
-    std::string command = "XDG_DATA_HOME=\"" + home.string() + "\" \"" UCC_PATH "\" makepackage RuneExtra \"" RUNE_SOURCE_DIR "/src/script/RuneExtra/Classes\" \"" + output.string() + "\" > /dev/null 2>&1";
-    REQUIRE(std::system(command.c_str()) == 0);
-
     rune::engine::initialize(RUNE_GAME_DATA);
-    rune::objects::unloadPackage(rune::Name("RuneExtra"));
-    REQUIRE(rune::objects::loadPackageFile(rune::Name("RuneExtra"), output, false) != nullptr);
     rune::objects::unloadPackage(rune::Name("RagnarVillage2"));
     auto world = std::make_unique<rune::World>();
     REQUIRE(world->loadMap("RagnarVillage2"));
     rune::UObject* player = world->player();
     REQUIRE(player != nullptr);
     rune::playerpawn::RendMap(player) = 5;
-    rune::UClass* original = rune::objects::findClass("RuneI.RuneHUD");
-    rune::UClass* extra = rune::objects::findClass("RuneExtra.RuneExtraHUD");
-    REQUIRE(original != nullptr);
-    REQUIRE(extra != nullptr);
-    CHECK(extra->isChildOf(original));
+    rune::UClass* hudClass = rune::objects::findClass("RuneI.RuneHUD");
+    REQUIRE(hudClass != nullptr);
     rune::UObject* canvas = rune::objects::newObject(rune::engineClasses().canvas, rune::objects::packageObject(rune::Name("Transient")), rune::Name(), 0);
     REQUIRE(canvas != nullptr);
 
@@ -315,9 +251,10 @@ TEST_CASE("the extra HUD keeps subtitles above the bloodlust bar only where the 
         float textBottom = 0;
         float textTop = 1e9f;
         float barTop = 1e9f;
+        float clipAfter = 0;
     };
 
-    auto layout = [&](rune::UClass* hudClass, float width, float height) {
+    auto layout = [&](float width, float height) {
         rune::UObject* hud = world->spawn(hudClass, player, rune::Name(), rune::actor::Location(player), {}, nullptr, true);
         REQUIRE(hud != nullptr);
         rune::playerpawn::myHUD(player) = hud;
@@ -325,6 +262,7 @@ TEST_CASE("the extra HUD keeps subtitles above the bloodlust bar only where the 
         REQUIRE(message.valid());
         message.obj(nullptr).s("Ragnar...It's fair time the village added your sword to our ranks, friend.").n(rune::Name("Subtitle")).run();
         std::vector<Tile> tiles;
+        Layout result;
         for (int frame = 0; frame < 20; frame++) {
             RecordingCanvas target;
             rune::vm::event(canvas, rune::Name("Reset"));
@@ -335,6 +273,7 @@ TEST_CASE("the extra HUD keeps subtitles above the bloodlust bar only where the 
             rune::canvasHooks().target = &target;
             rune::postRenderHud(player, canvas, 1);
             rune::canvasHooks().target = nullptr;
+            result.clipAfter = rune::canvas::ClipY(canvas);
             tiles = target.tiles;
             world->tick(0.1f);
         }
@@ -346,7 +285,6 @@ TEST_CASE("the extra HUD keeps subtitles above the bloodlust bar only where the 
                 }
             }
         }
-        Layout result;
         for (const Tile& tile : tiles) {
             if (fontPages.count(tile.texture)) {
                 result.textBottom = std::max(result.textBottom, tile.y + tile.h);
@@ -360,154 +298,42 @@ TEST_CASE("the extra HUD keeps subtitles above the bloodlust bar only where the 
         return result;
     };
 
-    Layout wideOriginal = layout(original, 1920, 1080);
-    Layout wideExtra = layout(extra, 1920, 1080);
-    REQUIRE(wideOriginal.barTop < 1080);
-    CHECK(wideOriginal.textTop == 1015);
-    CHECK(wideOriginal.textBottom > wideOriginal.barTop - 12);
-    CHECK(wideExtra.barTop == wideOriginal.barTop);
-    CHECK(wideExtra.textBottom <= wideExtra.barTop - 12);
-    CHECK(wideExtra.textBottom >= wideExtra.barTop - 13);
+    Layout wide = layout(1920, 1080);
+    REQUIRE(wide.barTop < 1080);
+    CHECK(wide.textTop < 1015);
+    CHECK(wide.textBottom <= wide.barTop - 12);
+    CHECK(wide.textBottom >= wide.barTop - 13);
+    CHECK(wide.clipAfter == 1080);
 
-    Layout smallOriginal = layout(original, 1024, 768);
-    Layout smallExtra = layout(extra, 1024, 768);
-    CHECK(smallOriginal.textTop == 703);
-    CHECK(smallExtra.textTop == smallOriginal.textTop);
-    CHECK(smallExtra.textBottom == smallOriginal.textBottom);
+    Layout small = layout(1024, 768);
+    CHECK(small.textTop == 703);
+    CHECK(small.clipAfter == 768);
 
     world.reset();
     rune::objects::unloadPackage(rune::Name("RagnarVillage2"));
-    rune::objects::unloadPackage(rune::Name("RuneExtra"));
-    std::filesystem::remove_all(home);
-}
-
-TEST_CASE("the bundled RuneExtra contains only our script classes and no game assets")
-{
-    rune::Package package(RUNE_SOURCE_DIR "/src/script/RuneExtra/Prebuilt/RuneExtra.u");
-    std::set<std::string> classes;
-    std::set<std::string> allowedTypes { "Class", "Function", "TextBuffer", "FloatProperty", "BoolProperty", "ObjectProperty", "IntProperty", "StrProperty", "ByteProperty" };
-    for (size_t i = 0; i < package.exports().size(); i++) {
-        int32_t ref = static_cast<int32_t>(i + 1);
-        std::string type = package.classOf(ref);
-        CAPTURE(type, package.objectName(ref));
-        CHECK(allowedTypes.count(type) == 1);
-        if (type == "Class") {
-            classes.insert(package.objectName(ref));
-        }
-    }
-    const std::set<std::string> expected { "RuneExtraHUD", "RuneExtraOptionsTop", "RuneExtraOptionsClientWindow", "RuneExtraOptionsScrollClient", "RuneExtraVideoOptionsClientWindow" };
-    CHECK(classes == expected);
-    REQUIRE(package.findExport("Class", "RuneExtraHUD") > 0);
-    CHECK(package.exportAt(package.findExport("Class", "RuneExtraHUD")).superRef < 0);
-    REQUIRE(package.findExport("Class", "RuneExtraOptionsTop") > 0);
-    CHECK(package.exportAt(package.findExport("Class", "RuneExtraOptionsTop")).superRef < 0);
-}
-
-TEST_CASE("the video options selector changes window mode and restores the active choice after failure", "[data]")
-{
-    rune::engine::initialize(RUNE_GAME_DATA);
-    rune::World world;
-    REQUIRE(world.loadMap("DM-Hel"));
-    rune::objects::unloadPackage(rune::Name("RuneExtra"));
-    REQUIRE(rune::objects::loadPackageFile(rune::Name("RuneExtra"), RUNE_SOURCE_DIR "/src/script/RuneExtra/Prebuilt/RuneExtra.u", false) != nullptr);
-    auto previousGet = rune::console::currentWindowModeHook;
-    auto previousSet = rune::console::setWindowModeHook;
-    auto previousRes = rune::console::currentResHook;
-    auto previousResolutions = rune::console::resolutionsHook;
-    rune::console::currentResHook = []() { return std::string("800x600"); };
-    rune::console::resolutionsHook = []() { return std::string("640x480 800x600"); };
-    VideoFixture fixture;
-    bool fail = false;
-    rune::console::currentWindowModeHook = [&]() { return std::string(rune::windowModeName(fixture.video.windowMode())); };
-    rune::console::setWindowModeHook = [&](const std::string& mode) {
-        if (fail) {
-            return false;
-        }
-        rune::WindowMode requested = mode == "borderless" ? rune::WindowMode::Borderless : mode == "fullscreen" ? rune::WindowMode::Fullscreen
-                                                                                                                : rune::WindowMode::Windowed;
-        return fixture.video.setWindowMode(requested, 800, 600);
-    };
-    auto* rootClass = rune::objects::findClass("UWindow.UWindowRootWindow");
-    REQUIRE(rootClass != nullptr);
-    auto* root = rune::objects::newObject(rootClass, rune::objects::packageObject(rune::Name("Transient")), rune::Name(), 0);
-    rune::vm::Call(root, rune::Name("BeginPlay")).run();
-    *reinterpret_cast<rune::UObject**>(root->propertyAddress(rune::Name("Console"))) = rune::player::Console(world.viewport);
-    rune::vm::Call look(root, rune::Name("GetLookAndFeel"));
-    look.s("RMenu.RuneLookAndFeel").run();
-    *reinterpret_cast<rune::UObject**>(root->propertyAddress(rune::Name("LookAndFeel"))) = *reinterpret_cast<rune::UObject**>(look.returnValue());
-    auto* pageClass = rune::objects::findClass("RuneExtra.RuneExtraVideoOptionsClientWindow");
-    REQUIRE(pageClass != nullptr);
-    rune::vm::Call create(root, rune::Name("CreateWindow"));
-    create.obj(pageClass).f(0).f(0).f(440).f(600).run();
-    auto* page = *reinterpret_cast<rune::UObject**>(create.returnValue());
-    REQUIRE(page != nullptr);
-    auto* combo = objectProperty(page, "WindowModeCombo");
-    REQUIRE(combo != nullptr);
-    auto selected = [&]() {
-        rune::vm::Call value(combo, rune::Name("GetValue2"));
-        value.run();
-        return *reinterpret_cast<std::string*>(value.returnValue());
-    };
-    auto resolutionCount = [&]() {
-        auto* list = objectProperty(objectProperty(page, "ResolutionCombo"), "List");
-        auto* items = objectProperty(list, "Items");
-        rune::vm::Call count(items, rune::Name("Count"));
-        count.run();
-        return *reinterpret_cast<int32_t*>(count.returnValue());
-    };
-    CHECK(selected() == "windowed");
-    CHECK(fixture.video.windowMode() == rune::WindowMode::Windowed);
-    CHECK(resolutionCount() == 2);
-    CHECK(floatProperty(combo, "WinTop") < floatProperty(objectProperty(page, "DriverLabel"), "WinTop"));
-    rune::vm::Call(combo, rune::Name("SetSelectedIndex")).i(1).run();
-    CHECK(selected() == "borderless");
-    CHECK(fixture.video.windowMode() == rune::WindowMode::Borderless);
-    CHECK(resolutionCount() == 1);
-    rune::vm::Call(combo, rune::Name("SetSelectedIndex")).i(2).run();
-    CHECK(selected() == "fullscreen");
-    CHECK(fixture.video.windowMode() == rune::WindowMode::Fullscreen);
-    CHECK(resolutionCount() == 2);
-    rune::vm::Call(combo, rune::Name("SetSelectedIndex")).i(0).run();
-    CHECK(selected() == "windowed");
-    CHECK(fixture.video.windowMode() == rune::WindowMode::Windowed);
-    fail = true;
-    rune::vm::Call(combo, rune::Name("SetSelectedIndex")).i(1).run();
-    CHECK(selected() == "windowed");
-    CHECK(fixture.video.windowMode() == rune::WindowMode::Windowed);
-    rune::console::currentResHook = previousRes;
-    rune::console::resolutionsHook = previousResolutions;
-    rune::console::currentWindowModeHook = previousGet;
-    rune::console::setWindowModeHook = previousSet;
-    rune::objects::unloadPackage(rune::Name("RuneExtra"));
 }
 
 namespace {
-    struct GraphicsOptions {
+    struct VideoPage {
         rune::World world;
         rune::Ini previous;
-        rune::UClass* pageClass = nullptr;
         const std::string section = "RuneGraphicsTest.Client";
 
-        GraphicsOptions()
+        VideoPage()
         {
             rune::engine::initialize(RUNE_GAME_DATA);
             REQUIRE(world.loadMap("DM-Hel"));
             previous = rune::config::system();
             rune::config::system().set("Engine.Engine", "ViewportManager", section);
-            rune::objects::unloadPackage(rune::Name("RuneExtra"));
-            REQUIRE(rune::objects::loadPackageFile(rune::Name("RuneExtra"), RUNE_SOURCE_DIR "/src/script/RuneExtra/Prebuilt/RuneExtra.u", false) != nullptr);
-            pageClass = rune::objects::findClass("RuneExtra.RuneExtraOptionsClientWindow");
-            REQUIRE(pageClass != nullptr);
         }
 
-        ~GraphicsOptions()
+        ~VideoPage()
         {
             rune::config::system() = previous;
             rune::config::system().save();
-            rune::objects::unloadPackage(rune::Name("RuneExtra"));
         }
 
-        rune::UObject* create()
+        rune::UObject* create(float width = 440, float height = 600)
         {
             auto* rootClass = rune::objects::findClass("UWindow.UWindowRootWindow");
             REQUIRE(rootClass != nullptr);
@@ -518,93 +344,246 @@ namespace {
             look.s("RMenu.RuneLookAndFeel").run();
             *reinterpret_cast<rune::UObject**>(root->propertyAddress(rune::Name("LookAndFeel"))) = *reinterpret_cast<rune::UObject**>(look.returnValue());
             rune::vm::Call call(root, rune::Name("CreateWindow"));
-            call.obj(pageClass).f(0).f(0).f(440).f(360).run();
+            call.obj(rune::objects::findClass("RMenu.RuneMenuVideoOptionsClientWindow")).f(0).f(0).f(width).f(height).run();
             auto* page = *reinterpret_cast<rune::UObject**>(call.returnValue());
             REQUIRE(page != nullptr);
             return page;
         }
+
+        std::string setting(const char* key) const
+        {
+            return rune::config::system().get(section, key).value_or("");
+        }
     };
+
+    rune::UObject* controlWithText(rune::UObject* window, const std::string& text)
+    {
+        for (rune::UObject* child = objectProperty(window, "FirstChildWindow"); child; child = objectProperty(child, "NextSiblingWindow")) {
+            uint8_t* caption = child->propertyAddress(rune::Name("Text"));
+            if (child->isA(rune::Name("UWindowDialogControl")) && caption && *reinterpret_cast<std::string*>(caption) == text) {
+                return child;
+            }
+        }
+        return nullptr;
+    }
 
     std::string comboValue(rune::UObject* combo)
     {
         REQUIRE(combo != nullptr);
-        rune::vm::Call value(combo, rune::Name("GetValue2"));
+        rune::vm::Call value(combo, rune::Name("GetValue"));
         value.run();
         return *reinterpret_cast<std::string*>(value.returnValue());
     }
 
-    std::string checkboxValue(rune::UObject* check)
+    uint32_t checked(rune::UObject* check)
     {
         REQUIRE(check != nullptr);
-        auto* property = check->cls->findProperty(rune::Name("bChecked"));
-        REQUIRE(property != nullptr);
-        return property->toText(check->data + property->offset);
+        return *reinterpret_cast<uint32_t*>(check->propertyAddress(rune::Name("bChecked")));
+    }
+
+    struct ComboTable {
+        const char* caption;
+        const char* key;
+        std::vector<std::pair<std::string, std::string>> values;
+    };
+
+    const std::vector<ComboTable>& comboTables()
+    {
+        static const std::vector<ComboTable> tables = {
+            { "Anti-Aliasing", "Multisampling", { { "0", "Off" }, { "1", "2x" }, { "2", "4x" }, { "3", "8x" } } },
+            { "Anisotropic Filtering", "Anisotropy", { { "0", "Off" }, { "1", "2x" }, { "2", "4x" }, { "3", "8x" }, { "4", "16x" } } },
+            { "Detail Distance", "DetailDistance", { { "0", "Normal" }, { "1", "Far" }, { "2", "Very Far" } } },
+            { "Vertical Sync", "VSync", { { "0", "Off" }, { "1", "On" }, { "2", "Adaptive" } } },
+            { "Frame Rate Limit", "FrameRateLimit", { { "0", "Off" }, { "1", "30" }, { "2", "60" }, { "3", "75" }, { "4", "120" }, { "5", "144" }, { "6", "165" }, { "7", "240" } } },
+            { "Ambient Occlusion", "AmbientOcclusion", { { "0", "Off" }, { "1", "Low" }, { "2", "Medium" }, { "3", "High" } } },
+            { "UI Scale", "UIScale", { { "0", "Auto" }, { "1", "Off" }, { "2", "2x" }, { "3", "3x" }, { "4", "4x" } } },
+        };
+        return tables;
+    }
+
+    const std::vector<std::pair<const char*, const char*>>& checkTables()
+    {
+        static const std::vector<std::pair<const char*, const char*>> tables = {
+            { "Raw Mouse Input", "RawMouseInput" },
+            { "Trilinear Filtering", "UseTrilinear" },
+            { "FXAA", "FXAA" },
+            { "Smooth Lighting", "SmoothLightmaps" },
+            { "Soft Particles", "SoftParticles" },
+            { "High Detail Textures", "UseS3TC" },
+            { "Large Text", "LargeText" },
+        };
+        return tables;
     }
 }
 
-TEST_CASE("graphics controls load renderer defaults without changing settings", "[data]")
+TEST_CASE("the video options add the graphics settings and large text below the stock controls without changing settings", "[data]")
 {
-    GraphicsOptions fixture;
+    VideoPage fixture;
     REQUIRE(rune::config::system().section(fixture.section).empty());
-    auto* page = fixture.create();
-    const char* defaults[] = { "0", "0", "0", "1", "0" };
-    for (int i = 0; i < 5; i++) {
-        CAPTURE(i);
-        CHECK(comboValue(objectProperty(page, "GraphicsCombo", i)) == defaults[i]);
+    rune::UObject* page = fixture.create();
+    const char* defaults[] = { "Off", "Off", "Normal", "On", "Off", "Off", "Auto" };
+    for (size_t i = 0; i < comboTables().size(); i++) {
+        CAPTURE(comboTables()[i].caption);
+        CHECK(comboValue(controlWithText(page, comboTables()[i].caption)) == defaults[i]);
     }
-    for (int i = 0; i < 3; i++) {
-        CHECK(checkboxValue(objectProperty(page, "GraphicsCheck", i)) == "False");
+    for (const auto& [caption, key] : checkTables()) {
+        CAPTURE(caption);
+        CHECK(checked(controlWithText(page, caption)) == 0);
     }
-    CHECK(objectProperty(page, "LargeTextCheck") != nullptr);
-    CHECK(rune::config::system().section(fixture.section).empty());
+    CHECK(comboValue(controlWithText(page, "Display Mode")) == "Windowed");
+    CHECK(checked(controlWithText(page, "Limit Texture Animation")) == 1);
+    rune::UObject* lastStock = objectProperty(page, "DynamicLightsCheck");
+    REQUIRE(lastStock != nullptr);
+    CHECK(floatProperty(controlWithText(page, "Display Mode"), "WinTop") > floatProperty(lastStock, "WinTop"));
+    CHECK(floatProperty(page, "DesiredHeight") > floatProperty(controlWithText(page, "Large Text"), "WinTop"));
+    for (const ComboTable& table : comboTables()) {
+        CHECK_FALSE(rune::config::system().get(fixture.section, table.key));
+    }
+    for (const auto& [caption, key] : checkTables()) {
+        CHECK_FALSE(rune::config::system().get(fixture.section, key));
+    }
+    CHECK_FALSE(rune::config::system().get(fixture.section, "DisplayMode"));
 }
 
-TEST_CASE("all eight graphics controls save their settings and reload them when reopened", "[data]")
+TEST_CASE("every graphics control saves its setting and shows it again when reopened", "[data]")
 {
-    GraphicsOptions fixture;
-    auto* page = fixture.create();
-    const char* comboKeys[] = { "Anisotropy", "Multisampling", "DetailDistance", "VSync", "FrameRateLimit" };
-    const int choices[] = { 4, 3, 2, 2, 7 };
-    const char* expected[] = { "4", "3", "2", "2", "7" };
-    const char* checkKeys[] = { "UseTrilinear", "FXAA", "SmoothLightmaps" };
-    for (int i = 0; i < 5; i++) {
-        CAPTURE(comboKeys[i]);
-        auto* combo = objectProperty(page, "GraphicsCombo", i);
-        REQUIRE(combo != nullptr);
-        rune::vm::Call(combo, rune::Name("SetSelectedIndex")).i(choices[i]).run();
-        CHECK(rune::config::system().get(fixture.section, comboKeys[i]) == expected[i]);
+    VideoPage fixture;
+    rune::UObject* page = fixture.create();
+    for (const ComboTable& table : comboTables()) {
+        CAPTURE(table.caption);
+        rune::vm::Call(controlWithText(page, table.caption), rune::Name("SetSelectedIndex")).i(static_cast<int32_t>(table.values.size() - 1)).run();
+        CHECK(fixture.setting(table.key) == table.values.back().first);
     }
-    for (int i = 0; i < 3; i++) {
-        CAPTURE(checkKeys[i]);
-        auto* check = objectProperty(page, "GraphicsCheck", i);
-        REQUIRE(check != nullptr);
-        rune::vm::Call(check, rune::Name("LMouseUp")).f(0).f(0).run();
-        CHECK(rune::config::system().get(fixture.section, checkKeys[i]) == "True");
+    for (const auto& [caption, key] : checkTables()) {
+        CAPTURE(caption);
+        rune::vm::Call(controlWithText(page, caption), rune::Name("LMouseUp")).f(1).f(1).run();
+        CHECK(fixture.setting(key) == "True");
     }
     rune::Ini saved;
     REQUIRE(saved.load(rune::config::system().path));
-    for (int i = 0; i < 5; i++) {
-        CHECK(saved.get(fixture.section, comboKeys[i]) == expected[i]);
+    for (const ComboTable& table : comboTables()) {
+        CHECK(saved.get(fixture.section, table.key) == table.values.back().first);
     }
-    for (int i = 0; i < 3; i++) {
-        CHECK(saved.get(fixture.section, checkKeys[i]) == "True");
+    rune::UObject* reopened = fixture.create();
+    for (const ComboTable& table : comboTables()) {
+        CHECK(comboValue(controlWithText(reopened, table.caption)) == table.values.back().second);
     }
-    auto* reopened = fixture.create();
-    for (int i = 0; i < 5; i++) {
-        CHECK(comboValue(objectProperty(reopened, "GraphicsCombo", i)) == expected[i]);
-    }
-    for (int i = 0; i < 3; i++) {
-        CHECK(checkboxValue(objectProperty(reopened, "GraphicsCheck", i)) == "True");
+    for (const auto& [caption, key] : checkTables()) {
+        CHECK(checked(controlWithText(reopened, caption)) == 1);
     }
 }
 
-TEST_CASE("graphics choices clamp saved indices to the available menu choices", "[data]")
+TEST_CASE("the display mode selector switches the mode and shows the active mode again when a switch fails", "[data]")
 {
-    GraphicsOptions fixture;
-    rune::config::system().set(fixture.section, "Anisotropy", "999");
-    rune::config::system().set(fixture.section, "Multisampling", "-5");
-    auto* page = fixture.create();
-    CHECK(comboValue(objectProperty(page, "GraphicsCombo", 0)) == "4");
-    CHECK(comboValue(objectProperty(page, "GraphicsCombo", 1)) == "0");
-    CHECK(rune::config::system().get(fixture.section, "Anisotropy") == "999");
+    VideoPage fixture;
+    auto previousHook = rune::setDisplayModeHook;
+    auto previousRes = rune::console::currentResHook;
+    auto previousResolutions = rune::console::resolutionsHook;
+    VideoFixture video;
+    bool fail = false;
+    std::vector<rune::DisplayMode> requested;
+    rune::setDisplayModeHook = [&](rune::DisplayMode mode) {
+        requested.push_back(mode);
+        if (fail || !video.video.setWindowMode(mode, 800, 600)) {
+            return;
+        }
+        rune::config::system().set(fixture.section, "DisplayMode", std::to_string(static_cast<int>(mode)));
+    };
+    rune::console::currentResHook = [&]() {
+        return std::string("800x600");
+    };
+    rune::console::resolutionsHook = [&]() {
+        return video.video.windowMode() == rune::DisplayMode::Borderless ? std::string("800x600") : std::string("640x480 800x600");
+    };
+    rune::UObject* page = fixture.create();
+    rune::UObject* combo = controlWithText(page, "Display Mode");
+    REQUIRE(combo != nullptr);
+    auto resolutionCount = [&]() {
+        rune::UObject* items = objectProperty(objectProperty(objectProperty(page, "ResolutionCombo"), "List"), "Items");
+        rune::vm::Call count(items, rune::Name("Count"));
+        count.run();
+        return *reinterpret_cast<int32_t*>(count.returnValue());
+    };
+    CHECK(comboValue(combo) == "Windowed");
+    CHECK(resolutionCount() == 2);
+    rune::vm::Call(combo, rune::Name("SetSelectedIndex")).i(2).run();
+    CHECK(comboValue(combo) == "Borderless");
+    CHECK(video.video.windowMode() == rune::DisplayMode::Borderless);
+    CHECK(resolutionCount() == 1);
+    rune::vm::Call(combo, rune::Name("SetSelectedIndex")).i(1).run();
+    CHECK(comboValue(combo) == "Fullscreen");
+    CHECK(video.video.windowMode() == rune::DisplayMode::Fullscreen);
+    CHECK(resolutionCount() == 2);
+    rune::vm::Call(combo, rune::Name("SetSelectedIndex")).i(0).run();
+    CHECK(comboValue(combo) == "Windowed");
+    CHECK(video.video.windowMode() == rune::DisplayMode::Windowed);
+    fail = true;
+    size_t before = requested.size();
+    rune::vm::Call(combo, rune::Name("SetSelectedIndex")).i(2).run();
+    CHECK(requested.size() == before + 1);
+    CHECK(comboValue(combo) == "Windowed");
+    CHECK(video.video.windowMode() == rune::DisplayMode::Windowed);
+    rune::setDisplayModeHook = previousHook;
+    rune::console::currentResHook = previousRes;
+    rune::console::resolutionsHook = previousResolutions;
+}
+
+TEST_CASE("fuzzed ini values, clicks and resizes never break the video options", "[data][fuzz]")
+{
+    VideoPage fixture;
+    std::mt19937 rng(Catch::getSeed());
+    const std::vector<std::string> garbage = { "", "-1", "0", "1", "2", "3", "4", "5", "99999999999", "-99999999999", "True", "False", "true", "TRUE", "abc", "2.7", " 3", "0x10", "1e9" };
+    for (int round = 0; round < 15; round++) {
+        INFO("round " << round);
+        for (const ComboTable& table : comboTables()) {
+            rune::config::system().set(fixture.section, table.key, garbage[rng() % garbage.size()]);
+        }
+        for (const auto& [caption, key] : checkTables()) {
+            rune::config::system().set(fixture.section, key, garbage[rng() % garbage.size()]);
+        }
+        rune::UObject* page = fixture.create(static_cast<float>(rng() % 1600), static_cast<float>(rng() % 1200));
+        for (const ComboTable& table : comboTables()) {
+            std::string shown = comboValue(controlWithText(page, table.caption));
+            bool known = std::any_of(table.values.begin(), table.values.end(), [&](const auto& value) {
+                return value.second == shown;
+            });
+            CHECK(known);
+        }
+        for (const auto& [caption, key] : checkTables()) {
+            CHECK(checked(controlWithText(page, caption)) <= 1);
+        }
+        rune::UObject* stockCombo = objectProperty(page, "ResolutionCombo");
+        rune::UObject* stockCheck = objectProperty(page, "DynamicLightsCheck");
+        rune::UObject* canvas = rune::objects::newObject(rune::engineClasses().canvas, rune::objects::packageObject(rune::Name("Transient")), rune::Name(), 0);
+        for (int action = 0; action < 30; action++) {
+            int kind = static_cast<int>(rng() % 3);
+            if (kind == 0) {
+                const ComboTable& table = comboTables()[rng() % comboTables().size()];
+                size_t index = rng() % table.values.size();
+                rune::vm::Call(controlWithText(page, table.caption), rune::Name("SetSelectedIndex")).i(static_cast<int32_t>(index)).run();
+                CHECK(comboValue(controlWithText(page, table.caption)) == table.values[index].second);
+                CHECK(fixture.setting(table.key) == table.values[index].first);
+            } else if (kind == 1) {
+                const auto& [caption, key] = checkTables()[rng() % checkTables().size()];
+                rune::UObject* check = controlWithText(page, caption);
+                uint32_t before = checked(check);
+                rune::vm::Call(check, rune::Name("LMouseUp")).f(1).f(1).run();
+                CHECK(checked(check) == (before ? 0u : 1u));
+                CHECK(fixture.setting(key) == (checked(check) ? "True" : "False"));
+            } else {
+                rune::vm::Call(page, rune::Name("SetSize")).f(static_cast<float>(rng() % 2000)).f(static_cast<float>(rng() % 1500)).run();
+                rune::vm::Call(page, rune::Name("BeforePaint")).obj(canvas).f(0).f(0).run();
+                for (const ComboTable& table : comboTables()) {
+                    rune::UObject* combo = controlWithText(page, table.caption);
+                    CHECK(floatProperty(combo, "WinLeft") == floatProperty(stockCombo, "WinLeft"));
+                    CHECK(floatProperty(combo, "WinWidth") == floatProperty(stockCombo, "WinWidth"));
+                }
+                for (const auto& [caption, key] : checkTables()) {
+                    rune::UObject* check = controlWithText(page, caption);
+                    CHECK(floatProperty(check, "WinLeft") == floatProperty(stockCheck, "WinLeft"));
+                    CHECK(floatProperty(check, "WinWidth") == floatProperty(stockCheck, "WinWidth"));
+                }
+            }
+        }
+    }
 }

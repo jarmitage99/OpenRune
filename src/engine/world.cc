@@ -92,6 +92,29 @@ namespace rune {
             return table;
         }
 
+        constexpr size_t ScriptObjectsBeforeCollect = 4096;
+
+        std::vector<World*>& liveWorlds()
+        {
+            static std::vector<World*> worlds;
+            static bool hooked = (objects::onCollect([](const std::unordered_set<UObject*>& doomed) {
+                for (World* world : worlds) {
+                    std::erase_if(world->runtimeObjects, [&](UObject* object) {
+                        return doomed.count(object) != 0;
+                    });
+                    std::erase_if(world->dying, [&](UObject* object) {
+                        return doomed.count(object) != 0;
+                    });
+                    std::erase_if(world->newlySpawned, [&](UObject* object) {
+                        return doomed.count(object) != 0;
+                    });
+                }
+            }),
+                true);
+            (void)hooked;
+            return worlds;
+        }
+
         const std::vector<size_t>& objectReferences(UClass* cls)
         {
             auto& table = referenceOffsets();
@@ -433,10 +456,12 @@ namespace rune {
     World::World()
     {
         current = this;
+        liveWorlds().push_back(this);
     }
 
     World::~World()
     {
+        std::erase(liveWorlds(), this);
         releaseTravel(arrivalTravel);
         if (entryLevel && entryLevel != this) {
             for (UObject* a : actors) {
@@ -472,6 +497,8 @@ namespace rune {
 
     bool World::loadMap(const std::string& mapUrl)
     {
+        std::string engineSection = config::system().get("Engine.Engine", "GameEngine").value_or("Engine.GameEngine");
+        collectGarbage = iequals(config::system().get(engineSection, "CollectGarbage").value_or("False"), "True");
         ParsedUrl parsed = parseUrl(mapUrl);
         std::vector<std::string> defaults;
         for (const auto& [key, value] : config::user().section("DefaultPlayer")) {
@@ -566,6 +593,7 @@ namespace rune {
                 collisionHash.remove(a);
                 actor::bDeleteMe(a) = 1;
                 a->destroyed = true;
+                dying.push_back(a);
                 actors[i] = nullptr;
             }
             std::swap(actor::Role(levelInfo), actor::RemoteRole(levelInfo));
@@ -673,7 +701,8 @@ namespace rune {
         if (gameInfo) {
             vm::event(gameInfo, Name("DetailChange"));
         }
-        runtimeStart = objects::all().size();
+        runtimeObjects.clear();
+        runtimeScanned = objects::all().size();
 
         UClass* playerClass = nullptr;
         std::string className = option(parsed, "Class");
@@ -695,7 +724,7 @@ namespace rune {
                 std::fprintf(stderr, "login failed: %s\n", error.c_str());
                 return false;
             }
-            playerpawn::bAdmin(pawn) = allAdmin || !netDriver ? 1 : 0;
+            playerpawn::bAdmin(pawn) = allAdmin || !net ? 1 : 0;
             playerpawn::ShowFlags(pawn) = 0x480c;
             possessLocal(pawn);
             vm::event(pawn, Name("TravelPreAccept"));
@@ -802,7 +831,7 @@ namespace rune {
         }
         actor::Role(pawn) = net::ROLE_Authority;
         actor::RemoteRole(pawn) = remoteRole;
-        playerpawn::bAdmin(pawn) = allAdmin || !netDriver ? 1 : 0;
+        playerpawn::bAdmin(pawn) = allAdmin || !net ? 1 : 0;
         playerpawn::ShowFlags(pawn) = 0x480c;
         playerpawn::Player(pawn) = player;
         player::Actor(player) = pawn;
@@ -1114,7 +1143,7 @@ namespace rune {
         return a;
     }
 
-    bool World::destroy(UObject* a, bool netForce)
+    bool World::destroy(UObject* a)
     {
         if (!a) {
             return false;
@@ -1122,11 +1151,11 @@ namespace rune {
         if (actor::bStatic(a) || actor::bNoDelete(a)) {
             return false;
         }
-        if (netMode == net::NM_Client && !netForce && actor::Role(a) < net::ROLE_Authority && !actor::bNetTemporary(a)) {
-            return false;
-        }
         if (actor::bDeleteMe(a) || a->destroyed) {
             return true;
+        }
+        if (net && !net->canDestroy(a)) {
+            return false;
         }
         if (a->stateFrame && a->stateFrame->state) {
             vm::event(a, Name("EndState"));
@@ -1179,9 +1208,10 @@ namespace rune {
             }
         }
         a->destroyed = true;
+        dying.push_back(a);
         collisionHash.remove(a);
-        if (netDriver) {
-            netDriver->actorDestroyed(a);
+        if (net) {
+            net->actorDestroyed(a);
         }
         ipdrv::actorDestroyed(a);
         audio::actorDestroyed(a);
@@ -1236,9 +1266,21 @@ namespace rune {
             scrub(a);
         }
         const std::vector<UObject*>& all = objects::all();
-        for (size_t i = runtimeStart; i < all.size(); i++) {
-            scrub(all[i]);
+        for (; runtimeScanned < all.size(); runtimeScanned++) {
+            runtimeObjects.push_back(all[runtimeScanned]);
         }
+        std::erase_if(runtimeObjects, [](UObject* object) {
+            return !object || object->destroyed;
+        });
+        for (UObject* object : runtimeObjects) {
+            scrub(object);
+        }
+        if (collectGarbage) {
+            for (UObject* object : dying) {
+                objects::releaseData(object);
+            }
+        }
+        dying.clear();
         actorsVersion++;
     }
 
@@ -1471,6 +1513,9 @@ namespace rune {
         levelinfo::Millisecond(levelInfo) = static_cast<int32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(clock.time_since_epoch()).count() % 1000);
         delta = std::clamp(delta, 0.001f, 0.4f);
         frame++;
+        if (collectGarbage && objects::scriptObjectsDue(ScriptObjectsBeforeCollect)) {
+            objects::collectScriptObjects();
+        }
 
         paused = !levelinfo::Pauser(levelInfo).empty();
         collisionHash.sync(actors);
@@ -1524,9 +1569,6 @@ namespace rune {
         }
         tickParity = tickParity ? 0 : 1;
         ipdrv::tick(*this);
-        if (netDriver) {
-            netDriver->tick(deltaSeconds);
-        }
         if (!levelinfo::NextURL(levelInfo).empty() && !travelPending) {
             levelinfo::NextSwitchCountdown(levelInfo) -= deltaSeconds;
             if (levelinfo::NextSwitchCountdown(levelInfo) <= 0) {

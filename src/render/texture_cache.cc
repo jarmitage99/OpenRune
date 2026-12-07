@@ -6,6 +6,7 @@
 #include <glad/gl.h>
 
 #include <algorithm>
+#include <bit>
 #include <exception>
 #include <vector>
 
@@ -60,6 +61,12 @@ namespace rune {
         animations.clear();
         proceduralFrames.clear();
         procedural.clear();
+        replacements.rescan();
+    }
+
+    void TextureCache::resetProcedural(UTexture* texture)
+    {
+        procedural.reset(texture);
     }
 
     uint32_t TextureCache::white()
@@ -78,10 +85,10 @@ namespace rune {
         if (!texture || !texture->data || !texture::AnimNext(texture)) {
             return texture;
         }
-        return advance(texture, animations[texture], time);
+        return advance(texture, animations[texture], time, constantRate);
     }
 
-    UTexture* TextureCache::advance(UTexture* texture, TextureAnimation& animation, double now)
+    UTexture* TextureCache::advance(UTexture* texture, TextureAnimation& animation, double now, float constantRate)
     {
         auto constantTimeTick = [&]() {
             UTexture* from = animation.current ? animation.current : texture;
@@ -98,11 +105,16 @@ namespace rune {
                 constantTimeTick();
             }
             float maxRate = texture::MaxFrameRate(texture);
+            float minRate = texture::MinFrameRate(texture);
+            if (maxRate == 0.0f && constantRate > 0.0f) {
+                maxRate = constantRate;
+                minRate = constantRate;
+            }
             if (maxRate == 0.0f) {
                 constantTimeTick();
             } else {
                 float minTime = 1.0f / std::clamp(maxRate, 0.01f, 100.0f);
-                float maxTime = 1.0f / std::clamp(texture::MinFrameRate(texture), 0.01f, 100.0f);
+                float maxTime = 1.0f / std::clamp(minRate, 0.01f, 100.0f);
                 animation.accumulator += delta;
                 if (animation.accumulator >= minTime) {
                     constantTimeTick();
@@ -137,30 +149,17 @@ namespace rune {
                 return &it->second;
             }
             lastFrame = frame;
-            std::vector<uint8_t> rgba;
             uint32_t width = 0;
             uint32_t height = 0;
-            bool changed = procedural.update(texture, time, rgba, width, height);
+            proceduralPixels.clear();
+            bool changed = procedural.update(texture, time, proceduralPixels, width, height);
             if (it != textures.end() && !changed) {
                 return &it->second;
             }
-            if (rgba.empty()) {
+            if (proceduralPixels.empty()) {
                 return it != textures.end() ? &it->second : nullptr;
             }
-            GLTextureInfo& info = textures[texture];
-            info.procedural = true;
-            if (!info.id) {
-                glGenTextures(1, &info.id);
-            }
-            info.width = width;
-            info.height = height;
-            info.masked = texture->masked();
-            glBindTexture(GL_TEXTURE_2D, info.id);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(width), static_cast<GLsizei>(height), 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-            info.smooth = true;
-            info.levels = 1;
-            setParameters(true, 1, trilinear, anisotropy);
-            return &info;
+            return &uploadDynamic(texture, proceduralPixels, width, height);
         }
 
         GLTextureInfo& info = textures[texture];
@@ -168,6 +167,29 @@ namespace rune {
             return nullptr;
         }
         return upload(texture, info, texture->masked()) ? &info : nullptr;
+    }
+
+    GLTextureInfo& TextureCache::uploadDynamic(UTexture* texture, const std::vector<uint8_t>& rgba, uint32_t width, uint32_t height)
+    {
+        GLTextureInfo& info = textures[texture];
+        if (info.id && info.procedural && info.width == width && info.height == height) {
+            glBindTexture(GL_TEXTURE_2D, info.id);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height), GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+            return info;
+        }
+        info.procedural = true;
+        if (!info.id) {
+            glGenTextures(1, &info.id);
+        }
+        info.width = width;
+        info.height = height;
+        info.masked = texture->masked();
+        glBindTexture(GL_TEXTURE_2D, info.id);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(width), static_cast<GLsizei>(height), 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        info.smooth = true;
+        info.levels = 1;
+        setParameters(true, 1, trilinear, anisotropy);
+        return info;
     }
 
     const GLTextureInfo* TextureCache::getMasked(UTexture* texture)
@@ -192,24 +214,37 @@ namespace rune {
         info.width = texture->width();
         info.height = texture->height();
         info.masked = masked;
+        if (uploadReplacement(texture, info)) {
+            return true;
+        }
         glGenTextures(1, &info.id);
         glBindTexture(GL_TEXTURE_2D, info.id);
+        const std::vector<TextureMip>& source = uploadMips(texture, highDetail);
+        bool compressed = &source == &texture->compressedMips;
         int32_t levels = 0;
-        for (size_t mip = 0; mip < texture->mips.size(); mip++) {
-            const TextureMip& level = texture->mips[mip];
+        for (size_t mip = 0; mip < source.size(); mip++) {
+            const TextureMip& level = source[mip];
             if (level.width == 0 || level.height == 0) {
                 break;
             }
-            if (mip > 0 && (level.width != std::max(1u, info.width >> mip) || level.height != std::max(1u, info.height >> mip))) {
+            if (mip > 0 && (level.width != std::max(1u, source[0].width >> mip) || level.height != std::max(1u, source[0].height >> mip))) {
                 break;
             }
             std::vector<uint8_t> pixels;
             try {
-                pixels = texture->rgba(mip);
+                pixels = compressed ? texture->highDetailRgba(mip) : texture->rgba(mip);
             } catch (const std::exception&) {
                 break;
             }
-            if (texture->format() == 0) {
+            if (compressed && info.masked) {
+                for (size_t i = 0; i < pixels.size(); i += 4) {
+                    if (pixels[i + 3] == 0) {
+                        pixels[i + 0] = 0;
+                        pixels[i + 1] = 0;
+                        pixels[i + 2] = 0;
+                    }
+                }
+            } else if (!compressed && texture->format() == 0) {
                 size_t count = std::min(level.data.size(), pixels.size() / 4);
                 bool paletteAlpha = texture->masked();
                 for (size_t i = 0; i < count; i++) {
@@ -236,6 +271,51 @@ namespace rune {
         info.levels = levels;
         setParameters(info.smooth, levels, trilinear, anisotropy);
         return true;
+    }
+
+    bool TextureCache::uploadReplacement(UTexture* texture, GLTextureInfo& info)
+    {
+        ReplacementImage image;
+        if (!replacements.load(texture, image)) {
+            return false;
+        }
+        if (info.masked) {
+            for (size_t i = 0; i < image.rgba.size(); i += 4) {
+                if (image.rgba[i + 3] == 0) {
+                    image.rgba[i + 0] = 0;
+                    image.rgba[i + 1] = 0;
+                    image.rgba[i + 2] = 0;
+                }
+            }
+        }
+        glGenTextures(1, &info.id);
+        glBindTexture(GL_TEXTURE_2D, info.id);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(image.width), static_cast<GLsizei>(image.height), 0, GL_RGBA, GL_UNSIGNED_BYTE, image.rgba.data());
+        glGenerateMipmap(GL_TEXTURE_2D);
+        info.smooth = !texture::bNoSmooth(texture);
+        info.levels = static_cast<int32_t>(std::bit_width(std::max(image.width, image.height)));
+        setParameters(info.smooth, info.levels, trilinear, anisotropy);
+        return true;
+    }
+
+    const std::vector<TextureMip>& TextureCache::uploadMips(const UTexture* texture, bool highDetail)
+    {
+        return highDetail && texture->hasHighDetail() ? texture->compressedMips : texture->mips;
+    }
+
+    void TextureCache::setHighDetail(bool enabled)
+    {
+        if (enabled == highDetail) {
+            return;
+        }
+        highDetail = enabled;
+        clear();
+    }
+
+    void TextureCache::setConstantRate(float rate)
+    {
+        constantRate = rate;
+        procedural.setConstantRate(rate);
     }
 
     void TextureCache::setFiltering(float newAnisotropy, bool newTrilinear)

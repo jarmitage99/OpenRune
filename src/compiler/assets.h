@@ -25,6 +25,7 @@ namespace rune::compiler {
 
     AssetHandler textureAssets();
     AssetHandler audioAssets();
+    AssetHandler meshAssets();
 
     const std::vector<AssetHandler>& assetHandlers();
     bool importAsset(ExecContext& context, const std::string& command);

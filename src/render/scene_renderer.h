@@ -10,6 +10,7 @@
 #include "render/render_device.h"
 #include "render/renderer.h"
 #include "render/span_buffer.h"
+#include "render/view_modes.h"
 
 #include <array>
 #include <cstdint>
@@ -66,8 +67,10 @@ namespace rune {
         void setOptions(const RenderOptions& newOptions) override;
         void readPixels(std::vector<uint8_t>& rgba, int& width, int& height) override;
         void flushLevel() override;
+        size_t actorCacheEntries() const;
         void setTime(double seconds) override;
         void setViewportTime(double seconds) override;
+        void setRenderMode(RenderMode mode);
 
         std::function<bool(UObject* actor, const std::function<void(UObject* item)>& emit)> iteratorHook;
 
@@ -98,6 +101,9 @@ namespace rune {
             int32_t first = 0;
             int32_t count = 0;
             std::vector<Vector> hull;
+            std::vector<GLVertex> vertices;
+            Vector center;
+            float radius = 0;
         };
 
         struct NodeEmit {
@@ -155,6 +161,10 @@ namespace rune {
             std::vector<int32_t> cullOrder;
             std::vector<std::vector<std::array<int32_t, 3>>> batchRanges;
             UObject* levelInfo = nullptr;
+            std::vector<GLVertex> vertices;
+            std::vector<GLVertex> wireVertices;
+            std::vector<GLVertex> portalVertices;
+            uint32_t flatVaos[2] = {};
         };
 
         struct TranslucentSurface {
@@ -176,6 +186,7 @@ namespace rune {
             float distance = 0;
             uint32_t flags = 0;
             uint32_t texture = 0;
+            float softness = 0;
             GroupExtra extra;
             std::vector<GLVertex> vertices;
         };
@@ -288,12 +299,15 @@ namespace rune {
         void drawDetail(const Batch& batch, const View& view, int32_t onlyNode);
         void drawBatch(const Batch& batch, const View& view, const int32_t* firsts, const int32_t* counts, int32_t ranges, int32_t onlyNode, uint32_t& uploadedLights);
         void occludeView(View& view, const std::vector<ScreenSpan>* open);
+        void pruneDestroyed();
         void gatherVisible(const View& view);
         void drawMirrors(const View& view, const std::vector<UObject*>& actors);
         void drawFrameContent(const View& view, const std::vector<UObject*>& actors, UObject* viewActor, bool occlude);
         void applyClip(const View& view);
         void drawSky(const View& frame, const std::vector<UObject*>& actors, UObject* viewActor);
         void markMirror(const View& view, const MirrorSurface& mirror);
+        void collectMoverMirrors(const std::vector<UObject*>& actors);
+        void drawMoverMirrorDepth(const View& view);
         void collectVolumetrics(const View& view);
         bool surfaceFog(int32_t surfIndex, const View& view);
         void drawFog(const Batch& batch, const View& view, int32_t onlyNode);
@@ -321,7 +335,7 @@ namespace rune {
         void flushTranslucent(const View& view);
         void drawGroup(uint32_t flags, uint32_t texture, const GroupExtra& extra, const std::vector<GLVertex>& vertices);
         void setActorOrder(UObject* actor, const View& view);
-        void queueTranslucent(uint32_t flags, uint32_t texture, const GroupExtra& extra, const std::vector<GLVertex>& vertices);
+        void queueTranslucent(uint32_t flags, uint32_t texture, const GroupExtra& extra, const std::vector<GLVertex>& vertices, float softness = 0);
         void flushBatches(std::unordered_map<uint64_t, std::vector<GLVertex>>& batches);
         View makeView(const Vector& location, const Rotator& rotation, float fov, float nearPlane);
         View makeView(const Vector& location, const Coords& axes, float fov, float nearPlane);
@@ -350,6 +364,9 @@ namespace rune {
         void selectActorLights(UObject* actor);
         void applyBlend(uint32_t polyFlags, int32_t extraFlags);
         const std::vector<MeshTriangle>& meshTriangles(UMesh* mesh);
+        uint32_t flatVao();
+        void drawWireframe(const View& view, const std::vector<UObject*>& actors, UObject* viewActor);
+        void drawPortals(const View& view);
 
         std::unique_ptr<RenderDevice> device;
         LightmapAtlas lightmaps;
@@ -411,6 +428,7 @@ namespace rune {
         std::map<std::tuple<UObject*, UMesh*, UObject*>, MeshDrawCache> meshDrawCaches;
         std::unordered_map<UObject*, BrushDrawCache> brushDrawCaches;
         std::unordered_map<UModel*, std::vector<Poly>> polyobjPolys;
+        std::vector<MirrorSurface> moverMirrors;
         std::unordered_map<UObject*, OcclusionState> occlusion;
         std::vector<UObject*> scratchCandidates;
         std::vector<UObject*> scratchDecals;
@@ -442,6 +460,7 @@ namespace rune {
         int32_t currentOrder = 0;
         int32_t fallbackOrder = 0;
         float currentDistance = 0;
+        bool softDepth = false;
         std::unordered_map<uint64_t, uint32_t> meshBatchFlags;
         std::unordered_map<uint64_t, uint32_t> meshBatchTextures;
         std::unordered_map<uint64_t, GroupExtra> meshBatchExtras;
@@ -459,5 +478,6 @@ namespace rune {
         float gammaExponent = 1;
         bool offscreen = false;
         RenderOptions options;
+        RenderMode renderMode = RenderMode::Textured;
     };
 }

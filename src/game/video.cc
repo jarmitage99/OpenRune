@@ -6,22 +6,10 @@
 
 #include <glad/gl.h>
 
+#include <algorithm>
 #include <cstdio>
 
 namespace rune {
-    const char* windowModeName(WindowMode mode)
-    {
-        switch (mode) {
-        case WindowMode::Borderless:
-            return "borderless";
-        case WindowMode::Fullscreen:
-            return "fullscreen";
-        case WindowMode::Windowed:
-        default:
-            return "windowed";
-        }
-    }
-
     Video::~Video()
     {
         close();
@@ -144,25 +132,31 @@ namespace rune {
         return current;
     }
 
-    WindowMode Video::windowMode() const
+    DisplayMode Video::windowMode() const
     {
         uint32_t flags = SDL_GetWindowFlags(sdlWindow);
         if ((flags & SDL_WINDOW_FULLSCREEN_DESKTOP) == SDL_WINDOW_FULLSCREEN_DESKTOP) {
-            return WindowMode::Borderless;
+            return DisplayMode::Borderless;
         }
-        return (flags & SDL_WINDOW_FULLSCREEN) ? WindowMode::Fullscreen : WindowMode::Windowed;
+        return (flags & SDL_WINDOW_FULLSCREEN) ? DisplayMode::Fullscreen : DisplayMode::Windowed;
     }
 
-    bool Video::setWindowMode(WindowMode mode, int width, int height)
+    bool Video::setWindowMode(DisplayMode mode, int width, int height)
     {
-        if (mode == WindowMode::Windowed) {
+        int display = std::max(SDL_GetWindowDisplayIndex(sdlWindow), 0);
+        if (mode == DisplayMode::Windowed) {
             if (SDL_SetWindowFullscreen(sdlWindow, 0) != 0) {
                 return false;
             }
+            SDL_SetWindowBordered(sdlWindow, SDL_TRUE);
             SDL_SetWindowSize(sdlWindow, width, height);
+            SDL_Rect bounds {};
+            if (SDL_GetDisplayUsableBounds(display, &bounds) == 0) {
+                SDL_SetWindowPosition(sdlWindow, bounds.x + std::max((bounds.w - width) / 2, 0), bounds.y + std::max((bounds.h - height) / 2, 0));
+            }
             return true;
         }
-        if (mode == WindowMode::Borderless) {
+        if (mode == DisplayMode::Borderless) {
             return SDL_SetWindowFullscreen(sdlWindow, SDL_WINDOW_FULLSCREEN_DESKTOP) == 0;
         }
         SDL_DisplayMode previous {};
@@ -171,9 +165,13 @@ namespace rune {
         wanted.w = width;
         wanted.h = height;
         SDL_DisplayMode closest {};
-        if (!SDL_GetClosestDisplayMode(SDL_GetWindowDisplayIndex(sdlWindow), &wanted, &closest) || SDL_SetWindowDisplayMode(sdlWindow, &closest) != 0) {
+        if (!SDL_GetClosestDisplayMode(display, &wanted, &closest) || SDL_SetWindowDisplayMode(sdlWindow, &closest) != 0) {
             return false;
         }
+        if ((SDL_GetWindowFlags(sdlWindow) & SDL_WINDOW_FULLSCREEN_DESKTOP) == SDL_WINDOW_FULLSCREEN) {
+            return true;
+        }
+        SDL_SetWindowFullscreen(sdlWindow, 0);
         if (SDL_SetWindowFullscreen(sdlWindow, SDL_WINDOW_FULLSCREEN) != 0) {
             SDL_SetWindowDisplayMode(sdlWindow, &previous);
             return false;

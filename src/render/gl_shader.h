@@ -23,6 +23,9 @@ namespace rune {
         void setTint(float r, float g, float b, float a);
         void setEye(const Vector& eye, const Vector& forward);
         void setClipPlanes(const float* planes, int32_t count);
+        void setOcclusion(float weight);
+        void setSoftDepth(uint32_t depthTexture, float nearPlane, float farPlane);
+        void setSoft(float distance, float neutral);
         void setBlend(BlendMode mode);
         void setDynamicLights(const std::vector<DynamicLight>& lights);
         void bindTexture(uint32_t texture);
@@ -50,6 +53,9 @@ namespace rune {
             int32_t forward = -1;
             int32_t clipPlanes = -1;
             int32_t clipCount = -1;
+            int32_t occlusion = -1;
+            int32_t linearize = -1;
+            int32_t soft = -1;
         };
 
         struct State {
@@ -66,6 +72,9 @@ namespace rune {
             float forward[3] = {};
             float clipPlanes[32] = {};
             int32_t clipCount = 0;
+            float occlusion = 0;
+            float linearize[3] = { 0, 1, 1 };
+            float soft[2] = {};
         };
 
         void setupAttributes();
@@ -117,24 +126,92 @@ namespace rune {
         ScenePass(const ScenePass&) = delete;
         ScenePass& operator=(const ScenePass&) = delete;
 
-        void begin(int width, int height, int samples);
+        void begin(int width, int height, int samples, bool occlusion, bool depthCopy);
         void end(int width, int height, bool fxaa);
+        uint32_t copyDepth(int width, int height);
+        bool occluding() const;
+        uint32_t sceneFramebuffer() const;
+        uint32_t sceneDepth() const;
+        uint32_t sceneMask() const;
+        void setMaskWrites(bool enabled);
+        void clearMask();
 
     private:
+        void releaseTextures();
+        void releaseMask();
+        void releaseCopy();
+
         uint32_t program = 0;
         uint32_t vao = 0;
         uint32_t texture = 0;
         uint32_t framebuffer = 0;
         uint32_t colorBuffer = 0;
         uint32_t depthBuffer = 0;
+        uint32_t maskBuffer = 0;
+        uint32_t depthTexture = 0;
+        uint32_t maskTexture = 0;
+        uint32_t copyFramebuffer = 0;
+        uint32_t copyTexture = 0;
+        int copyWidth = 0;
+        int copyHeight = 0;
         int32_t target = 0;
         int32_t maxSamples = 0;
         int32_t inverseSizeLocation = -1;
         int bufferWidth = 0;
         int bufferHeight = 0;
         int bufferSamples = 0;
+        bool bufferOcclusion = false;
         int textureWidth = 0;
         int textureHeight = 0;
-        bool multisampled = false;
+        bool offscreen = false;
+        bool occlusionActive = false;
+        bool maskWrites = false;
+    };
+
+    class OcclusionPass {
+    public:
+        OcclusionPass();
+        ~OcclusionPass();
+        OcclusionPass(const OcclusionPass&) = delete;
+        OcclusionPass& operator=(const OcclusionPass&) = delete;
+
+        void apply(uint32_t sceneFramebuffer, uint32_t sceneDepth, uint32_t sceneMask, int width, int height, OcclusionQuality quality, float nearPlane, float farPlane, float tanHalfWidth, float tanHalfHeight);
+        void release();
+
+    private:
+        struct Program {
+            uint32_t id = 0;
+            int32_t linearize = -1;
+            int32_t divisor = -1;
+            int32_t unproject = -1;
+            int32_t direction = -1;
+            int32_t mapping = -1;
+        };
+
+        void resize(int width, int height, int divisor);
+        void resolve(uint32_t sceneFramebuffer, int width, int height);
+        void releaseResolve();
+        void run(const Program& program, uint32_t target, int width, int height, uint32_t texture);
+
+        Program prepare;
+        Program occlusion[3];
+        Program blur;
+        Program blurResolve;
+        Program composite;
+        uint32_t vao = 0;
+        uint32_t resolveFramebuffer = 0;
+        uint32_t depthTexture = 0;
+        uint32_t maskTexture = 0;
+        uint32_t packedFramebuffers[3] = {};
+        uint32_t packedTextures[3] = {};
+        uint32_t resultFramebuffer = 0;
+        uint32_t resultTexture = 0;
+        int textureWidth = 0;
+        int textureHeight = 0;
+        int textureDivisor = 0;
+        int packedWidth = 0;
+        int packedHeight = 0;
+        int resolveWidth = 0;
+        int resolveHeight = 0;
     };
 }

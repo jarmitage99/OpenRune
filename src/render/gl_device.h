@@ -25,8 +25,13 @@ namespace rune {
         void bindGammaTarget(int width, int height) override;
         void resolveGamma(int width, int height, float exponent) override;
         void applyGamma(int width, int height, float exponent) override;
-        void beginScene(int width, int height, int samples) override;
+        void beginScene(int width, int height, int samples, OcclusionQuality ambientOcclusion, bool softParticles) override;
         void endScene(int width, int height, bool fxaa) override;
+        void beginOcclusion() override;
+        void setOcclusionSource(OcclusionSource source) override;
+        void applyOcclusion(float nearPlane, float farPlane, float tanHalfWidth, float tanHalfHeight) override;
+        bool captureSceneDepth(float nearPlane, float farPlane) override;
+        void setSoft(float distance, float neutral) override;
         void readPixels(int width, int height, uint8_t* rgba) override;
 
         void setViewport(int x, int y, int width, int height) override;
@@ -40,6 +45,7 @@ namespace rune {
         void setDepthRange(float nearValue, float farValue) override;
         void setColorWrite(bool enabled) override;
         void setCulling(bool enabled) override;
+        void setWireframe(bool enabled) override;
         void setFrontFace(bool clockwise) override;
         void setPolygonOffset(bool enabled, float factor, float units) override;
         void setBlend(BlendMode mode) override;
@@ -77,7 +83,7 @@ namespace rune {
         const GLTextureInfo* texture(UTexture* texture) override;
         const GLTextureInfo* maskedTexture(UTexture* texture) override;
         uint32_t whiteTexture() override;
-        void setTextureFiltering(float anisotropy, bool trilinear) override;
+        void setTextureOptions(float anisotropy, bool trilinear, float rate, bool highDetail) override;
         void clearTextures() override;
 
         uint32_t createLightmap(int32_t size, const uint8_t* rgba) override;
@@ -92,8 +98,12 @@ namespace rune {
         std::unique_ptr<UberShader> shader;
         std::unique_ptr<GammaPass> gammaPass;
         std::unique_ptr<ScenePass> scenePass;
+        std::unique_ptr<OcclusionPass> occlusionPass;
         std::unique_ptr<TextureCache> textures;
         std::unique_ptr<GLCanvas> canvasImpl;
         std::unordered_map<uint32_t, uint32_t> staticBuffers;
+        int sceneWidth = 0;
+        OcclusionQuality occlusionQuality = OcclusionQuality::Off;
+        int sceneHeight = 0;
     };
 }

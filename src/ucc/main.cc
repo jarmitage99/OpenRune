@@ -5,22 +5,18 @@
 #include "compiler/script_package.h"
 #include "core/config.h"
 #include "core/objects.h"
-#include "core/url.h"
-#include "engine/net.h"
 #include "engine/package.h"
 #include "engine/resources.h"
 #include "engine/world.h"
 
 #include <algorithm>
-#include <chrono>
-#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
-#include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -33,7 +29,6 @@ namespace {
         std::printf("   ucc exportsources <package.u> <directory>          Export scripts and #exec source files\n");
         std::printf("   ucc make                                           Rebuild UnrealScript packages\n");
         std::printf("   ucc makepackage <name> <classes> <output.u>        Build one package from a classes directory\n");
-        std::printf("   ucc server <map>[?game=<class>][?port=<port>]      Run a dedicated server\n");
     }
 
     std::string lower(std::string text)
@@ -196,6 +191,30 @@ namespace {
         return files;
     }
 
+    void rebindResident(rune::Linker* linker, rune::UObject* package)
+    {
+        std::unordered_map<std::string, rune::UObject*> live;
+        for (rune::UObject* object : rune::compiler::packageContents(package)) {
+            live.emplace(lower(object->pathName()), object);
+        }
+        rune::compiler::discardStaleFields(package);
+        for (size_t i = 0; i < linker->file().exports().size(); i++) {
+            int32_t ref = static_cast<int32_t>(i + 1);
+            rune::UObject* cached = linker->object(ref);
+            if (cached && cached->destroyed) {
+                auto found = live.find(lower(cached->pathName()));
+                linker->rebind(ref, found != live.end() ? found->second : nullptr);
+            }
+        }
+    }
+
+    std::string exportPath(const rune::Package& file, int32_t ref)
+    {
+        const rune::ExportEntry& entry = file.exportAt(ref);
+        std::string name = file.nameAt(entry.name);
+        return entry.outer > 0 ? exportPath(file, entry.outer) + "." + name : file.name() + "." + name;
+    }
+
     bool buildPackage(const std::filesystem::path& root, const std::string& name, const std::filesystem::path& sources, const std::filesystem::path& output)
     {
         std::printf("Building %s from %s\n", name.c_str(), sources.string().c_str());
@@ -204,13 +223,23 @@ namespace {
             std::printf("No files for package: %s\n", sources.string().c_str());
             return false;
         }
+        rune::Linker* residentLinker = rune::objects::findLinker(rune::Name(name));
+        bool resident = residentLinker != nullptr;
+        if (resident) {
+            loadFully(residentLinker);
+        }
+        rune::objects::setPackageFile(rune::Name(name), {});
         rune::UObject* package = rune::objects::packageObject(rune::Name(name));
         rune::compiler::PackageCompiler compiler(package, [](const std::string& line) {
             std::printf("%s\n", line.c_str());
         });
         std::filesystem::path shipped = root / "System" / (name + ".u");
+        std::unordered_map<std::string, size_t> conform;
         if (std::filesystem::exists(shipped)) {
             rune::Package original(shipped);
+            for (size_t i = 0; i < original.exports().size(); i++) {
+                conform.emplace(lower(exportPath(original, static_cast<int32_t>(i + 1))), i);
+            }
             std::vector<rune::Name> natives;
             for (size_t i = 0; i < original.exports().size(); i++) {
                 const rune::ExportEntry& entry = original.exports()[i];
@@ -219,6 +248,19 @@ namespace {
                 }
             }
             compiler.setNativeClasses(std::move(natives));
+            std::unordered_map<std::string, size_t> created;
+            for (size_t i = 0; i < original.exports().size(); i++) {
+                if (original.exports()[i].classRef == 0) {
+                    created.emplace(lower(original.nameAt(original.exports()[i].name)), i);
+                }
+            }
+            std::stable_sort(files.begin(), files.end(), [&](const std::filesystem::path& a, const std::filesystem::path& b) {
+                auto first = created.find(lower(a.stem().string()));
+                auto second = created.find(lower(b.stem().string()));
+                size_t left = first != created.end() ? first->second : created.size();
+                size_t right = second != created.end() ? second->second : created.size();
+                return left < right;
+            });
         }
         for (const std::filesystem::path& file : files) {
             std::ifstream in(file, std::ios::binary);
@@ -230,12 +272,27 @@ namespace {
             std::printf("Failure - %d error(s)\n", compiler.errors());
             return false;
         }
+        if (resident) {
+            rebindResident(residentLinker, package);
+        }
+        std::vector<rune::UObject*> contents = rune::compiler::packageContents(package);
+        std::stable_sort(contents.begin(), contents.end(), [&](rune::UObject* a, rune::UObject* b) {
+            auto first = conform.find(lower(a->pathName()));
+            auto second = conform.find(lower(b->pathName()));
+            size_t left = first != conform.end() ? first->second : conform.size();
+            size_t right = second != conform.end() ? second->second : conform.size();
+            return left < right;
+        });
         std::string error;
-        if (!rune::compiler::saveScriptPackage(package, output, &error)) {
+        if (!rune::compiler::saveScriptPackage(package, contents, output, &error)) {
             std::printf("Failed to save %s: %s\n", output.string().c_str(), error.c_str());
             return false;
         }
         std::printf("Saved %s\n", output.string().c_str());
+        rune::objects::setPackageFile(rune::Name(name), output);
+        if (resident) {
+            return true;
+        }
         for (rune::UObject* object : rune::compiler::packageContents(package)) {
             if (rune::UClass* cls = rune::cast<rune::UClass>(object)) {
                 cls->defaultObject->destroyed = true;
@@ -248,6 +305,12 @@ namespace {
             return false;
         }
         loadFully(linker);
+        for (rune::UObject* object : std::vector<rune::UObject*>(rune::objects::all())) {
+            rune::UClass* cls = rune::cast<rune::UClass>(object);
+            if (cls && !cls->destroyed && cls->superField && cls->superField->destroyed) {
+                cls->superField = rune::objects::findClass(cls->superField->pathName());
+            }
+        }
         return true;
     }
 
@@ -306,69 +369,6 @@ namespace {
     }
 }
 
-namespace {
-    volatile std::sig_atomic_t stopRequested = 0;
-
-    void requestStop(int)
-    {
-        stopRequested = 1;
-    }
-
-    int server(const std::filesystem::path& root, const std::vector<std::string>& args)
-    {
-        rune::engine::initialize(root.string());
-        std::string url = args.empty() ? rune::config::system().get("URL", "LocalMap").value_or("DM-Hel") : args[0];
-        std::string portText = rune::urlOption(url, "port");
-        if (portText.empty()) {
-            portText = rune::config::system().get("URL", "Port").value_or(std::to_string(rune::net::DefaultPort));
-        }
-        std::string error;
-        std::unique_ptr<rune::net::Driver> driver = rune::net::Driver::listen(static_cast<uint16_t>(std::atoi(portText.c_str())), error);
-        if (!driver) {
-            std::fprintf(stderr, "%s\n", error.c_str());
-            return 1;
-        }
-        int rate = std::atoi(rune::config::system().get("IpDrv.TcpNetDriver", "NetServerMaxTickRate").value_or("20").c_str());
-        rate = std::clamp(rate, 10, 120);
-        std::signal(SIGINT, requestStop);
-        std::signal(SIGTERM, requestStop);
-        std::unique_ptr<rune::World> world;
-        while (!stopRequested) {
-            if (world) {
-                driver->attach(nullptr);
-                if (world->level) {
-                    rune::objects::unloadPackage(world->level->outermost()->name);
-                }
-                world.reset();
-            }
-            world = std::make_unique<rune::World>();
-            world->netMode = rune::net::NM_DedicatedServer;
-            world->netDriver = driver.get();
-            if (!world->loadMap(url)) {
-                std::fprintf(stderr, "cannot load %s\n", url.c_str());
-                return 1;
-            }
-            driver->attach(world.get());
-            world->spawnServerActors(rune::config::system().getAll("Engine.GameEngine", "ServerActors"));
-            std::printf("Server running %s on port %u\n", url.c_str(), static_cast<unsigned>(driver->port()));
-            std::fflush(stdout);
-            auto step = std::chrono::duration<double>(1.0 / rate);
-            auto next = std::chrono::steady_clock::now();
-            while (!stopRequested && !world->travelPending) {
-                world->tick(static_cast<float>(step.count()));
-                next += std::chrono::duration_cast<std::chrono::steady_clock::duration>(step);
-                std::this_thread::sleep_until(next);
-            }
-            if (world->travelPending) {
-                url = rune::travelUrl(world->url, world->travelUrl, world->travelType);
-            }
-        }
-        driver->attach(nullptr);
-        world.reset();
-        return 0;
-    }
-}
-
 int main(int argc, char** argv)
 {
     std::vector<std::string> args(argv + 1, argv + argc);
@@ -377,9 +377,6 @@ int main(int argc, char** argv)
         return 0;
     }
     std::filesystem::path root = rune::config::findGameRoot(RUNE_GAME_DATA);
-    if (lower(args[0]) == "server") {
-        return server(root, std::vector<std::string>(args.begin() + 1, args.end()));
-    }
     rune::objects::setEditorMode(true);
     rune::config::setApplyClassDefaults(false);
     std::string command = lower(args[0]);

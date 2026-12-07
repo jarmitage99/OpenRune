@@ -234,6 +234,25 @@ namespace rune {
         return out;
     }
 
+    bool UTexture::hasHighDetail() const
+    {
+        uint8_t* compFormat = propertyAddress(Name("CompFormat"));
+        if (!compFormat || *compFormat != 3 || compressedMips.empty() || mips.empty()) {
+            return false;
+        }
+        const TextureMip& top = compressedMips[0];
+        size_t blocks = static_cast<size_t>((top.width + 3) / 4) * ((top.height + 3) / 4);
+        return top.width >= mips[0].width && top.height >= mips[0].height && top.data.size() >= blocks * 8;
+    }
+
+    std::vector<uint8_t> UTexture::highDetailRgba(size_t mip) const
+    {
+        const TextureMip& level = compressedMips.at(mip);
+        std::vector<uint8_t> out(static_cast<size_t>(level.width) * level.height * 4);
+        decodeDxt1(level, out);
+        return out;
+    }
+
     void UFont::serialize(Reader& reader, Linker& source)
     {
         size_t count = readCount(reader);

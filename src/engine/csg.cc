@@ -290,6 +290,9 @@ namespace rune {
             if (options.geometry) {
                 stats = bsp::csgRebuild(level);
             }
+            if (options.cancel && options.cancel->load()) {
+                return stats;
+            }
             if (options.bsp) {
                 size_t brushes = stats.brushes;
                 stats = bsp::bspRebuild(level, options.optimization, options.balance, options.zones, options.optimizeGeometry);

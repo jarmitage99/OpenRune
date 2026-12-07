@@ -124,14 +124,79 @@ namespace rune {
             snapshot.nativeAfter = captureNative(snapshot.object);
             snapshot.destroyedAfter = snapshot.object->destroyed;
         }
+        pending->bytes = transactionBytes(*pending);
         done.push_back(std::move(*pending));
         pending.reset();
         undone.clear();
+        trim();
     }
 
     void EditorHistory::cancel()
     {
         pending.reset();
+    }
+
+    void EditorHistory::revert()
+    {
+        if (!pending) {
+            return;
+        }
+        if (pending->level) {
+            pending->actorsAfter = pending->level->actors;
+        }
+        apply(*pending, false);
+        pending.reset();
+    }
+
+    size_t EditorHistory::transactionBytes(const Transaction& transaction)
+    {
+        size_t bytes = (transaction.actorsBefore.size() + transaction.actorsAfter.size()) * sizeof(UObject*);
+        for (const Snapshot& snapshot : transaction.snapshots) {
+            size_t objectSize = snapshot.object && snapshot.object->cls ? snapshot.object->cls->size : 0;
+            bytes += (snapshot.before ? objectSize : 0) + (snapshot.after ? objectSize : 0);
+            for (const std::shared_ptr<NativeState>& state : { snapshot.nativeBefore, snapshot.nativeAfter }) {
+                if (!state) {
+                    continue;
+                }
+                bytes += state->vectors.size() * sizeof(Vector) + state->points.size() * sizeof(Vector);
+                bytes += state->nodes.size() * sizeof(BspNode) + state->surfs.size() * sizeof(BspSurf) + state->verts.size() * sizeof(BspVert);
+                bytes += state->zones.size() * sizeof(ZoneProperties) + state->lightMaps.size() * sizeof(LightMapIndex) + state->lightBits.size();
+                bytes += state->nodeBounds.size() * sizeof(BoundingBox) + state->leafHulls.size() * sizeof(int32_t) + state->leaves.size() * sizeof(ConvexLeaf);
+                bytes += state->lights.size() * sizeof(UObject*) + state->polyList.size() * sizeof(Poly);
+            }
+        }
+        return bytes;
+    }
+
+    void EditorHistory::trim()
+    {
+        while (done.size() > 1 && memoryUsage() > memoryLimit) {
+            done.erase(done.begin());
+            dropped++;
+        }
+    }
+
+    void EditorHistory::setMemoryLimit(size_t bytes)
+    {
+        memoryLimit = bytes;
+        trim();
+    }
+
+    size_t EditorHistory::droppedCount() const
+    {
+        return dropped;
+    }
+
+    size_t EditorHistory::memoryUsage() const
+    {
+        size_t bytes = 0;
+        for (const Transaction& transaction : done) {
+            bytes += transaction.bytes;
+        }
+        for (const Transaction& transaction : undone) {
+            bytes += transaction.bytes;
+        }
+        return bytes;
     }
 
     void EditorHistory::apply(const Transaction& transaction, bool forward)
@@ -188,6 +253,7 @@ namespace rune {
         done.clear();
         undone.clear();
         pending.reset();
+        dropped = 0;
     }
 
     size_t EditorHistory::undoCount() const

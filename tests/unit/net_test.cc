@@ -8,7 +8,10 @@
 #include "engine/net.h"
 #include "engine/props_engine.h"
 #include "engine/resources.h"
+#include "engine/net_socket.h"
 #include "engine/world.h"
+#include "net/gns_transport.h"
+#include "game_process.h"
 
 #include <catch_amalgamated.hpp>
 
@@ -67,6 +70,30 @@ namespace {
     constexpr char CommandStop = 1;
     constexpr char CommandTravel = 2;
 
+    uint16_t nextTestPort()
+    {
+        static int used = 0;
+        return static_cast<uint16_t>(21000 + (getpid() % 400) * 50 + (used++ % 50));
+    }
+
+    void tickClient(rune::World& world, rune::net::Driver& driver)
+    {
+        world.tick(1.0f / 30.0f);
+        driver.tick(1.0f / 30.0f);
+    }
+
+    std::string awaitWelcome(rune::net::Driver& driver)
+    {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (driver.welcomeUrl.empty() && !driver.closed && std::chrono::steady_clock::now() < deadline) {
+            driver.tick(1.0f / 30.0f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        std::string url = driver.welcomeUrl;
+        driver.welcomeUrl.clear();
+        return url;
+    }
+
     const PlayerReport* findPlayer(const ServerReport& report, const std::string& name)
     {
         for (const PlayerReport& player : report.player) {
@@ -77,19 +104,19 @@ namespace {
         return nullptr;
     }
 
-    std::unique_ptr<rune::World> startServerWorld(rune::net::Driver& driver, const ServerOptions& options, const std::string& url)
+    std::unique_ptr<rune::World> startServerWorld(rune::net::Driver& driver, const ServerOptions& options, const std::string& url, uint16_t port)
     {
         auto world = std::make_unique<rune::World>();
         world->netMode = options.listen ? rune::net::NM_ListenServer : rune::net::NM_DedicatedServer;
-        world->netDriver = &driver;
+        world->netPort = port;
+        driver.setWorld(world.get());
         if (!world->loadMap(url)) {
             _exit(2);
         }
-        driver.attach(world.get());
         return world;
     }
 
-    void runServer(int reportPipe, int stopPipe, ServerOptions options)
+    void runServer(int reportPipe, int stopPipe, ServerOptions options, uint16_t port)
     {
         rune::engine::initialize(RUNE_GAME_DATA);
         if (options.services) {
@@ -101,14 +128,14 @@ namespace {
                 rune::config::applyObjectConfig(webServer->defaultObject);
             }
         }
-        std::string error;
-        std::unique_ptr<rune::net::Driver> driver = rune::net::Driver::listen(0, error);
-        if (!driver) {
+        std::unique_ptr<rune::net::Transport> transport = rune::net::listenTransport(port);
+        if (!transport) {
             _exit(2);
         }
-        std::unique_ptr<rune::World> world = startServerWorld(*driver, options, options.listen ? "DM-Hel?game=RuneI.RuneMultiPlayer?Name=Host" : "DM-Hel?game=RuneI.RuneMultiPlayer");
+        std::unique_ptr<rune::net::Driver> driver = std::make_unique<rune::net::Driver>(*transport, true);
+        std::unique_ptr<rune::World> world = startServerWorld(*driver, options, options.listen ? "DM-Hel?game=RuneI.RuneMultiPlayer?Name=Host" : "DM-Hel?game=RuneI.RuneMultiPlayer", port);
         ServerReport report;
-        report.port = driver->port();
+        report.port = port;
         if (options.services) {
             world->spawnServerActors({ "UWeb.WebServer", "IpServer.UdpServerQuery", "IpServer.UdpServerUplink DoUplink=True MasterServerAddress=master.invalid" });
             for (rune::UObject* a : world->actors) {
@@ -138,10 +165,10 @@ namespace {
             }
             if (world->travelPending) {
                 std::string url = rune::travelUrl(world->url, world->travelUrl, world->travelType);
-                driver->attach(nullptr);
+                driver->setWorld(nullptr);
                 rune::objects::unloadPackage(world->level->outermost()->name);
                 world.reset();
-                world = startServerWorld(*driver, options, url);
+                world = startServerWorld(*driver, options, url, port);
                 keg = nullptr;
             }
             if (keg && sound && ++frame % 15 == 0) {
@@ -166,6 +193,7 @@ namespace {
                 }
             }
             world->tick(1.0f / 30.0f);
+            driver->tick(1.0f / 30.0f);
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         for (rune::UObject* p = rune::levelinfo::PawnList(world->levelInfo); p; p = rune::pawn::nextPawn(p)) {
@@ -180,12 +208,7 @@ namespace {
                 }
             }
         }
-        rune::UClass* connectionClass = rune::objects::intrinsicClass(rune::Name("NetConnection"));
-        for (rune::UObject* object : rune::objects::all()) {
-            if (object && !object->destroyed && object->cls == connectionClass && object != connectionClass->defaultObject) {
-                report.connections++;
-            }
-        }
+        report.connections = static_cast<int32_t>(driver->connectionCount());
         std::snprintf(report.map, sizeof(report.map), "%s", world->level->outermost()->name.c_str());
         if (write(reportPipe, &report, sizeof(report)) != static_cast<ssize_t>(sizeof(report))) {
             _exit(4);
@@ -201,6 +224,7 @@ namespace {
 
         explicit ServerProcess(ServerOptions options = {})
         {
+            uint16_t port = nextTestPort();
             rune::objects::unloadPackage(rune::Name("DM-Hel"));
             REQUIRE(pipe(reports) == 0);
             REQUIRE(pipe(stops) == 0);
@@ -210,7 +234,7 @@ namespace {
                 close(reports[0]);
                 close(stops[1]);
                 fcntl(stops[0], F_SETFL, O_NONBLOCK);
-                runServer(reports[1], stops[0], options);
+                runServer(reports[1], stops[0], options, port);
             }
             close(reports[1]);
             close(stops[0]);
@@ -254,20 +278,18 @@ TEST_CASE("a client joins a dedicated server, is possessed as an autonomous prox
 {
     rune::engine::initialize(RUNE_GAME_DATA);
     ServerProcess server;
-    std::string error;
-    std::unique_ptr<rune::net::Driver> driver = rune::net::Driver::connect("127.0.0.1", server.started.port, "?Name=NetTester?Class=RuneI.Ragnar", error);
-    REQUIRE(driver != nullptr);
-    std::string map;
-    REQUIRE(driver->waitForWelcome(20.0, map, error));
-    CHECK(map == "DM-Hel");
     rune::World world;
+    std::unique_ptr<rune::net::Transport> transport = rune::net::connectTransport("127.0.0.1:" + std::to_string(server.started.port));
+    REQUIRE(transport != nullptr);
+    std::unique_ptr<rune::net::Driver> driver = std::make_unique<rune::net::Driver>(*transport, false);
+    std::string map = awaitWelcome(*driver);
+    CHECK(map == "DM-Hel");
     world.netMode = rune::net::NM_Client;
-    world.netDriver = driver.get();
-    driver->attach(&world);
+    driver->setWorld(&world);
     REQUIRE(world.loadMap(map));
     CHECK(world.gameInfo == nullptr);
     CHECK(rune::levelinfo::NetMode(world.levelInfo) == rune::net::NM_Client);
-    driver->join();
+    driver->join("?Name=NetTester?Class=RuneI.Ragnar");
     bool moving = false;
     world.inputHook = [&moving](rune::UObject* pawn, float delta) {
         if (moving && delta >= 0) {
@@ -276,14 +298,14 @@ TEST_CASE("a client joins a dedicated server, is possessed as an autonomous prox
         }
     };
     waitFor([&]() {
-        world.tick(1.0f / 30.0f);
+        tickClient(world, *driver);
         std::this_thread::sleep_for(std::chrono::milliseconds(5)); }, [&]() { return world.player() != nullptr; });
     rune::UObject* pawn = world.player();
     REQUIRE(pawn != nullptr);
     CHECK(rune::actor::Role(pawn) == rune::net::ROLE_AutonomousProxy);
     CHECK(rune::actor::RemoteRole(pawn) == rune::net::ROLE_Authority);
     for (int i = 0; i < 60; i++) {
-        world.tick(1.0f / 30.0f);
+        tickClient(world, *driver);
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     rune::UObject* info = rune::pawn::PlayerReplicationInfo(pawn);
@@ -292,12 +314,12 @@ TEST_CASE("a client joins a dedicated server, is possessed as an autonomous prox
     rune::Vector start = rune::actor::Location(pawn);
     moving = true;
     for (int i = 0; i < 90; i++) {
-        world.tick(1.0f / 30.0f);
+        tickClient(world, *driver);
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     moving = false;
     for (int i = 0; i < 30; i++) {
-        world.tick(1.0f / 30.0f);
+        tickClient(world, *driver);
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     rune::Vector end = rune::actor::Location(pawn);
@@ -308,53 +330,54 @@ TEST_CASE("a client joins a dedicated server, is possessed as an autonomous prox
     REQUIRE(tester != nullptr);
     rune::Vector serverLocation { tester->x, tester->y, tester->z };
     CHECK((serverLocation - end).size() < 30.0f);
-    CHECK_FALSE(driver->disconnected());
+    CHECK_FALSE(driver->closed);
     waitFor([&]() {
-        world.tick(1.0f / 30.0f);
-        std::this_thread::sleep_for(std::chrono::milliseconds(5)); }, [&]() { return driver->disconnected(); });
-    CHECK(driver->disconnected());
+        tickClient(world, *driver);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5)); }, [&]() { return driver->closed; });
+    CHECK(driver->closed);
+    driver->setWorld(nullptr);
 }
 #endif
 
 #ifndef _WIN32
 namespace {
     struct Client {
-        std::unique_ptr<rune::net::Driver> driver;
         std::unique_ptr<rune::World> world;
+        std::unique_ptr<rune::net::Transport> transport;
+        std::unique_ptr<rune::net::Driver> driver;
         std::string ignoredTravel;
         int32_t ignoredTravelType = -1;
 
         explicit Client(uint16_t port)
         {
-            std::string error;
-            driver = rune::net::Driver::connect("127.0.0.1", port, "?Name=NetTester?Class=RuneI.Ragnar", error);
-            REQUIRE(driver != nullptr);
-            std::string map;
-            REQUIRE(driver->waitForWelcome(20.0, map, error));
+            transport = rune::net::connectTransport("127.0.0.1:" + std::to_string(port));
+            REQUIRE(transport != nullptr);
+            driver = std::make_unique<rune::net::Driver>(*transport, false);
+            std::string map = awaitWelcome(*driver);
+            REQUIRE_FALSE(map.empty());
             enter(map);
         }
 
         ~Client()
         {
-            world->netDriver = nullptr;
             driver.reset();
+            transport.reset();
         }
 
         void enter(const std::string& map)
         {
             if (world) {
-                driver->attach(nullptr);
+                driver->setWorld(nullptr);
                 rune::objects::unloadPackage(world->level->outermost()->name);
                 world.reset();
             }
             world = std::make_unique<rune::World>();
             world->netMode = rune::net::NM_Client;
-            world->netDriver = driver.get();
-            driver->attach(world.get());
+            driver->setWorld(world.get());
             REQUIRE(world->loadMap(map));
-            driver->join();
+            driver->join("?Name=NetTester?Class=RuneI.Ragnar");
             waitFor([&]() {
-                world->tick(1.0f / 30.0f);
+                tickClient(*world, *driver);
                 std::this_thread::sleep_for(std::chrono::milliseconds(5)); }, [&]() { return world->player() != nullptr; });
             REQUIRE(world->player() != nullptr);
         }
@@ -362,14 +385,15 @@ namespace {
         void tick(int count = 1)
         {
             for (int i = 0; i < count; i++) {
-                world->tick(1.0f / 30.0f);
+                tickClient(*world, *driver);
                 if (world->travelPending) {
                     ignoredTravel = world->travelUrl;
                     ignoredTravelType = world->travelType;
                     world->travelPending = false;
                 }
-                std::string map;
-                if (driver->takeWelcome(map)) {
+                if (!driver->welcomeUrl.empty()) {
+                    std::string map = driver->welcomeUrl;
+                    driver->welcomeUrl.clear();
                     enter(map);
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -410,20 +434,22 @@ namespace {
 
     void runPeer(int reportPipe, int commandPipe, uint16_t port)
     {
-        std::string error;
-        std::unique_ptr<rune::net::Driver> driver = rune::net::Driver::connect("127.0.0.1", port, "?Name=Second?Class=RuneI.Ragnar", error);
-        std::string map;
-        if (!driver || !driver->waitForWelcome(20.0, map, error)) {
+        std::unique_ptr<rune::net::Transport> transport = rune::net::connectTransport("127.0.0.1:" + std::to_string(port));
+        if (!transport) {
+            _exit(2);
+        }
+        std::unique_ptr<rune::net::Driver> driver = std::make_unique<rune::net::Driver>(*transport, false);
+        std::string map = awaitWelcome(*driver);
+        if (map.empty()) {
             _exit(2);
         }
         rune::World world;
         world.netMode = rune::net::NM_Client;
-        world.netDriver = driver.get();
-        driver->attach(&world);
+        driver->setWorld(&world);
         if (!world.loadMap(map)) {
             _exit(3);
         }
-        driver->join();
+        driver->join("?Name=Second?Class=RuneI.Ragnar");
         int walking = 0;
         world.inputHook = [&walking](rune::UObject* pawn, float delta) {
             if (walking > 0 && delta >= 0) {
@@ -438,13 +464,13 @@ namespace {
             char command = 0;
             if (read(commandPipe, &command, 1) == 1) {
                 if (command == CommandStop) {
-                    world.netDriver = nullptr;
                     driver.reset();
+                    transport.reset();
                     _exit(0);
                 }
                 walking = 12;
             }
-            world.tick(1.0f / 30.0f);
+            tickClient(world, *driver);
             if (!ready && world.player() && rune::pawn::PlayerReplicationInfo(world.player())) {
                 ready = true;
                 char signal = 1;
@@ -690,7 +716,7 @@ TEST_CASE("a server travel takes connected clients to the new map on the same co
     waitFor([&]() { client.tick(); }, [&]() { return client.map() == "DM-Ruins"; });
     CHECK(client.map() == "DM-Ruins");
     CHECK(client.driver.get() == driver);
-    CHECK_FALSE(driver->disconnected());
+    CHECK_FALSE(driver->closed);
     CHECK(client.ignoredTravel == "DM-Ruins");
     CHECK(client.ignoredTravelType == rune::TRAVEL_Relative);
     rune::UObject* pawn = client.world->player();
@@ -731,5 +757,118 @@ TEST_CASE("a listen server's local player and a joining client see each other", 
     REQUIRE(tester != nullptr);
     CHECK((rune::Vector { tester->x, tester->y, tester->z } - own).size() < 30.0f);
     CHECK(report.connections == 1);
+}
+#endif
+
+#if defined(RUNE_PATH) && !defined(_WIN32)
+namespace {
+    using testprocess::eventually;
+    using testprocess::GameProcess;
+    using testprocess::ScratchDirectory;
+
+    bool anyContains(const std::vector<std::string>& lines, const std::string& text)
+    {
+        for (const std::string& line : lines) {
+            if (line.find(text) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool pawnPosition(GameProcess& process, const std::string& name, float& x, float& y)
+    {
+        std::string marker = "name " + name + " role ";
+        for (const std::string& line : process.ask("players", "pawn ")) {
+            size_t at = line.find(marker);
+            int role = 0;
+            float z = 0;
+            if (at != std::string::npos && std::sscanf(line.c_str() + at + marker.size(), "%d at %f %f %f", &role, &x, &y, &z) == 4) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void playMatch(const std::string& environment)
+    {
+        ScratchDirectory scratch;
+        std::string port = std::to_string(nextTestPort());
+        GameProcess server("--server \"DM-Hel?game=RuneI.RuneMultiPlayer\" --port " + port, scratch.path / "server.log", environment);
+        REQUIRE(eventually([&]() {
+            return server.output().find("server running") != std::string::npos;
+        },
+            120));
+        GameProcess alice("\"127.0.0.1:" + port + "?Name=Alice?Class=RuneI.Ragnar\" --headless", scratch.path / "alice.log", environment);
+        GameProcess bob("\"127.0.0.1:" + port + "?Name=Bob?Class=RuneI.Ragnar\" --headless", scratch.path / "bob.log", environment);
+        REQUIRE(eventually([&]() {
+            return anyContains(alice.ask("players", "pawn "), "name Alice role 3") && anyContains(bob.ask("players", "pawn "), "name Bob role 3");
+        },
+            120));
+        REQUIRE(anyContains(server.ask("players", "pawn "), "name Alice role 4"));
+        REQUIRE_FALSE(server.ask("place Alice PlayerStart 0 60", "placed").empty());
+        REQUIRE_FALSE(server.ask("place Bob PlayerStart 0 200", "placed").empty());
+        float startX = 0;
+        float startY = 0;
+        REQUIRE(eventually([&]() {
+            float x = 0;
+            float y = 0;
+            return pawnPosition(server, "Alice", startX, startY) && pawnPosition(alice, "Alice", x, y) && std::abs(x - startX) + std::abs(y - startY) < 1.0f;
+        }));
+        alice.send("press W");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        alice.send("release W");
+        float serverX = 0;
+        float serverY = 0;
+        float ownX = 0;
+        float ownY = 0;
+        float seenX = 0;
+        float seenY = 0;
+        bool converged = eventually([&]() {
+            if (!pawnPosition(server, "Alice", serverX, serverY) || !pawnPosition(alice, "Alice", ownX, ownY) || !pawnPosition(bob, "Alice", seenX, seenY)) {
+                return false;
+            }
+            bool moved = std::abs(serverX - startX) + std::abs(serverY - startY) > 20.0f;
+            return moved && std::abs(serverX - ownX) + std::abs(serverY - ownY) < 3.0f && std::abs(serverX - seenX) + std::abs(serverY - seenY) < 3.0f;
+        });
+        INFO("start " << startX << " " << startY << " server " << serverX << " " << serverY << " own " << ownX << " " << ownY << " seen " << seenX << " " << seenY);
+        CHECK(converged);
+    }
+}
+
+TEST_CASE("two clients play on a dedicated rune --server over the network", "[data][net]")
+{
+    playMatch("");
+}
+
+TEST_CASE("two clients play over a link that loses, delays, reorders and duplicates packets", "[data][net]")
+{
+    playMatch("RUNE_NET_LOSS=10 RUNE_NET_LAG=60 RUNE_NET_REORDER=10 RUNE_NET_DUP=5");
+}
+
+TEST_CASE("reconnect after disconnect joins the last server again", "[data][net]")
+{
+    ScratchDirectory scratch;
+    std::string port = std::to_string(nextTestPort());
+    GameProcess server("--server \"DM-Hel?game=RuneI.RuneMultiPlayer\" --port " + port, scratch.path / "server.log", "");
+    REQUIRE(eventually([&]() {
+        return server.output().find("server running") != std::string::npos;
+    },
+        120));
+    GameProcess alice("\"unreal://127.0.0.1:" + port + "?Name=Alice?Class=RuneI.Ragnar\" --renderer soft", scratch.path / "alice.log", "SDL_VIDEODRIVER=offscreen");
+    REQUIRE(eventually([&]() {
+        return anyContains(server.ask("players", "pawn "), "name Alice");
+    },
+        120));
+    alice.send("exec disconnect");
+    REQUIRE(eventually([&]() {
+        return alice.ask("exec mapname", "DM-Hel").empty() && !anyContains(server.ask("players", "pawn "), "name Alice");
+    },
+        60));
+    alice.send("exec reconnect");
+    REQUIRE(eventually([&]() {
+        return !alice.ask("exec mapname", "DM-Hel").empty() && anyContains(server.ask("players", "pawn "), "name Alice");
+    },
+        120));
 }
 #endif

@@ -159,9 +159,13 @@ var Module = {
             statusElement.style.display = "none";
         }
     },
-    onAbort: function (reason) {
+    showError: function (text) {
         statusElement.style.display = "block";
-        messageElement.textContent = "Error: " + reason;
+        progressElement.style.display = "none";
+        messageElement.textContent = "Error: " + text;
+    },
+    onAbort: function (reason) {
+        Module.showError(reason);
     }
 };
 Module.canvas.addEventListener("click", function () {

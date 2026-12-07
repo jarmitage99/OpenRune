@@ -1,414 +1,430 @@
 #include "engine/net.h"
 
+#include "core/config.h"
+#include "core/url.h"
 #include "core/objects.h"
 #include "core/vm.h"
 #include "engine/actor.h"
+#include "engine/console.h"
 #include "engine/world.h"
 
-#include <chrono>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <stdexcept>
-#include <thread>
+#include <optional>
 
 namespace rune::net {
     namespace {
-        Driver* activeDriver = nullptr;
-
         constexpr uint8_t MessageHello = 1;
         constexpr uint8_t MessageWelcome = 2;
         constexpr uint8_t MessageJoin = 3;
-        constexpr uint8_t MessageOpen = 4;
-        constexpr uint8_t MessageUpdate = 5;
-        constexpr uint8_t MessageClose = 6;
-        constexpr uint8_t MessageCall = 7;
-        constexpr uint8_t MessagePossess = 8;
-        constexpr uint8_t MessageBye = 9;
+        constexpr uint8_t MessageFailure = 4;
+        constexpr uint8_t MessageDefine = 5;
+        constexpr uint8_t MessageActor = 6;
+        constexpr uint8_t MessageClose = 7;
+        constexpr uint8_t MessageCall = 8;
+
+        constexpr uint8_t ActorOpen = 1;
+        constexpr uint8_t ActorStatic = 2;
 
         constexpr uint8_t RefNone = 0;
-        constexpr uint8_t RefChannel = 1;
-        constexpr uint8_t RefPath = 2;
+        constexpr uint8_t RefStatic = 1;
+        constexpr uint8_t RefActor = 2;
 
-        constexpr double ReplicationInterval = 1.0 / 30.0;
         constexpr double RelevantTimeout = 5.0;
-        constexpr size_t MaxMessage = 1 << 22;
+        constexpr double RelevantCheckInterval = 0.3;
+        constexpr double SpawnPrioritySeconds = 1.0;
 
-        struct Out {
-            std::vector<uint8_t> data;
+        Driver* active = nullptr;
 
-            void u8(uint8_t value)
-            {
-                data.push_back(value);
-            }
-
-            void u16(uint16_t value)
-            {
-                u8(static_cast<uint8_t>(value & 255));
-                u8(static_cast<uint8_t>(value >> 8));
-            }
-
-            void u32(uint32_t value)
-            {
-                for (int i = 0; i < 4; i++) {
-                    u8(static_cast<uint8_t>((value >> (8 * i)) & 255));
-                }
-            }
-
-            void f32(float value)
-            {
-                uint32_t bits = 0;
-                std::memcpy(&bits, &value, sizeof(bits));
-                u32(bits);
-            }
-
-            void str(const std::string& value)
-            {
-                u32(static_cast<uint32_t>(value.size()));
-                data.insert(data.end(), value.begin(), value.end());
-            }
-
-            void bytes(const std::vector<uint8_t>& value)
-            {
-                data.insert(data.end(), value.begin(), value.end());
-            }
-        };
-
-        struct In {
-            const uint8_t* data = nullptr;
-            size_t size = 0;
-            size_t position = 0;
-
-            void need(size_t count)
-            {
-                if (position + count > size) {
-                    throw std::runtime_error("truncated network message");
-                }
-            }
-
-            uint8_t u8()
-            {
-                need(1);
-                return data[position++];
-            }
-
-            uint16_t u16()
-            {
-                uint16_t low = u8();
-                return static_cast<uint16_t>(low | (u8() << 8));
-            }
-
-            uint32_t u32()
-            {
-                uint32_t value = 0;
-                for (int i = 0; i < 4; i++) {
-                    value |= static_cast<uint32_t>(u8()) << (8 * i);
-                }
-                return value;
-            }
-
-            float f32()
-            {
-                uint32_t bits = u32();
-                float value = 0;
-                std::memcpy(&value, &bits, sizeof(value));
-                return value;
-            }
-
-            std::string str()
-            {
-                uint32_t length = u32();
-                need(length);
-                std::string value(reinterpret_cast<const char*>(data + position), length);
-                position += length;
-                return value;
-            }
-        };
-
-        void message(Connection& connection, uint8_t type, const Out& body)
+        bool remoteHook(UObject* context, UFunction* function, uint8_t* locals)
         {
-            Out header;
-            header.u32(static_cast<uint32_t>(body.data.size()));
-            header.u8(type);
-            connection.output.insert(connection.output.end(), header.data.begin(), header.data.end());
-            connection.output.insert(connection.output.end(), body.data.begin(), body.data.end());
+            return active->remoteCall(context, function, locals);
+        }
+
+        bool persistent(UObject* a)
+        {
+            return actor::bStatic(a) || actor::bNoDelete(a);
         }
 
         bool isActor(UObject* object)
         {
-            return object && object->isA(engineClasses().actor);
+            return object->cls && object->cls->isChildOf(engineClasses().actor);
         }
 
-        UObject* topOwner(UObject* actor)
+        UObject* topOwner(UObject* a)
         {
-            UObject* top = actor;
-            for (int guard = 0; guard < 32 && actor::Owner(top); guard++) {
-                top = actor::Owner(top);
+            int guard = 0;
+            while (actor::Owner(a) && guard++ < 64) {
+                a = actor::Owner(a);
             }
-            return top;
+            return a;
         }
 
-        bool ownedBy(UObject* actor, UObject* owner)
+        UFunction* rootFunction(UFunction* function)
         {
-            for (UObject* current = actor; current; current = actor::Owner(current)) {
-                if (current == owner) {
-                    return true;
+            while (UFunction* parent = cast<UFunction>(function->superField)) {
+                objects::ensureLoaded(parent);
+                function = parent;
+            }
+            return function;
+        }
+
+        std::string optionValue(const std::string& options, std::string_view key)
+        {
+            size_t mark = options.find('?');
+            while (mark != std::string::npos) {
+                size_t next = options.find('?', mark + 1);
+                std::string item = options.substr(mark + 1, next == std::string::npos ? std::string::npos : next - mark - 1);
+                size_t equals = item.find('=');
+                if (equals != std::string::npos && iequals(item.substr(0, equals), key)) {
+                    return item.substr(equals + 1);
                 }
-                if (current == actor::Owner(current)) {
-                    break;
-                }
+                mark = next;
             }
-            return false;
+            return {};
         }
 
-        UClass* ownerClass(UObject* field)
+        struct ReceiveState {
+            Vector location;
+            Rotator rotation;
+            UObject* base = nullptr;
+            uint32_t collideActors = 0;
+            float radius = 0;
+            float height = 0;
+            Plane simAnim;
+            Name animSequence;
+            Vector simInterpolate;
+        };
+
+        int32_t quantize(float value)
         {
-            for (UObject* outer = field; outer; outer = outer->outer) {
-                if (UClass* cls = cast<UClass>(outer)) {
-                    return cls;
-                }
+            if (!(value > -1048576.0f)) {
+                return value < 0 ? -1048576 : 0;
             }
-            return nullptr;
+            if (value > 1048576.0f) {
+                return 1048576;
+            }
+            return static_cast<int32_t>(std::lround(value));
         }
 
-        bool condition(UObject* actor, UField* field, uint16_t offset)
+        float netPriority(Connection& connection, UObject* a, Channel* channel, const Vector& viewLocation, const Vector& viewDirection, double time)
         {
-            UClass* owner = ownerClass(field);
-            if (!owner || offset >= owner->script.size()) {
-                return false;
+            double since = channel ? time - channel->lastUpdate : time - connection.waiting.emplace(a, time - SpawnPrioritySeconds).first->second;
+            float facing = 0;
+            if (actor::bAlwaysRelevant(a)) {
+                facing = 0;
+            } else if (connection.pawn && pawn::Weapon(connection.pawn) == a) {
+                facing = 1;
+            } else if (actor::RemoteRole(a) > ROLE_DumbProxy || actor::Physics(a) == PHYS_None) {
+                Vector direction = actor::Location(a) - viewLocation;
+                float along = viewDirection.dot(direction);
+                facing = along < 0 ? -1.0f : viewDirection.dot(direction.normal());
             }
-            Frame frame;
-            frame.object = actor;
-            frame.node = owner;
-            frame.code = owner->script.data() + offset;
-            uint32_t value = 0;
-            try {
-                frame.step(actor, &value);
-            } catch (const std::exception& error) {
-                std::fprintf(stderr, "replication condition of %s failed: %s\n", field->name.c_str(), error.what());
-                return false;
+            float weight = actor::NetPriority(a) * static_cast<float>(since);
+            if (actor::bAlwaysRelevant(a)) {
+                weight *= std::min(actor::NetUpdateFrequency(a) * 0.1f, 1.0f);
             }
-            return value != 0;
+            return (3.0f + facing) * weight;
         }
 
-        void writeRef(Out& out, Connection& connection, UObject* object, bool& resolved)
+        bool samePlane(const Plane& a, const Plane& b)
         {
-            if (!object || object->destroyed) {
-                out.u8(RefNone);
-                return;
-            }
-            if (isActor(object)) {
-                auto it = connection.channels.find(object);
-                if (it != connection.channels.end()) {
-                    out.u8(RefChannel);
-                    out.u32(it->second.id);
-                    return;
-                }
-                if (!actor::bStatic(object) && !actor::bNoDelete(object)) {
-                    resolved = false;
-                    out.u8(RefNone);
-                    return;
-                }
-            }
-            out.u8(RefPath);
-            out.str(object->pathName());
+            return std::memcmp(&a, &b, sizeof(Plane)) == 0;
         }
 
-        UObject* readRef(In& in, Connection& connection)
+        ReceiveState preReceive(UObject* a)
         {
-            uint8_t kind = in.u8();
-            if (kind == RefChannel) {
-                auto it = connection.byId.find(in.u32());
-                return it == connection.byId.end() || it->second->destroyed ? nullptr : it->second;
+            ReceiveState saved;
+            saved.location = actor::Location(a);
+            saved.rotation = actor::Rotation(a);
+            saved.base = actor::Base(a);
+            saved.collideActors = actor::bCollideActors(a);
+            saved.radius = actor::CollisionRadius(a);
+            saved.height = actor::CollisionHeight(a);
+            saved.simAnim = actor::SimAnim(a);
+            saved.animSequence = actor::AnimSequence(a);
+            if (isMover(a)) {
+                saved.simInterpolate = mover::SimInterpolate(a);
             }
-            if (kind == RefPath) {
-                std::string path = in.str();
-                UObject* found = objects::findObject(path, nullptr);
-                if (!found) {
-                    found = objects::loadObject(path, nullptr);
-                    objects::flushLoads();
-                }
-                return found;
-            }
-            return nullptr;
+            return saved;
         }
 
-        void writeValue(Out& out, Connection& connection, const UProperty* property, const uint8_t* address, bool& resolved)
+        void postReceive(World& world, UObject* a, ReceiveState saved)
         {
-            switch (property->type) {
-            case PropType::Byte:
-                out.u8(*address);
-                break;
-            case PropType::Int:
-                out.u32(*reinterpret_cast<const uint32_t*>(address));
-                break;
-            case PropType::Bool:
-                out.u8(*reinterpret_cast<const uint32_t*>(address) != 0 ? 1 : 0);
-                break;
-            case PropType::Float:
-                out.f32(*reinterpret_cast<const float*>(address));
-                break;
-            case PropType::Name:
-                out.str(reinterpret_cast<const Name*>(address)->str());
-                break;
-            case PropType::Str:
-            case PropType::String:
-                out.str(*reinterpret_cast<const std::string*>(address));
-                break;
-            case PropType::Object:
-            case PropType::Class:
-                writeRef(out, connection, *reinterpret_cast<UObject* const*>(address), resolved);
-                break;
-            case PropType::Struct:
-                for (UProperty* member : property->structType->properties) {
-                    for (int32_t i = 0; i < member->arrayDim; i++) {
-                        writeValue(out, connection, member, address + member->offset + static_cast<size_t>(i) * member->elementSize(), resolved);
+            std::swap(actor::Location(a), saved.location);
+            std::swap(actor::Rotation(a), saved.rotation);
+            std::swap(actor::Base(a), saved.base);
+            std::swap(actor::bCollideActors(a), saved.collideActors);
+            std::swap(actor::CollisionRadius(a), saved.radius);
+            std::swap(actor::CollisionHeight(a), saved.height);
+            if (isMover(a) && !(saved.simInterpolate == mover::SimInterpolate(a))) {
+                Vector interpolate = mover::SimInterpolate(a);
+                mover::OldPos(a) = mover::SimOldPos(a);
+                mover::OldRot(a) = { mover::SimOldRotPitch(a), mover::SimOldRotYaw(a), mover::SimOldRotRoll(a) };
+                actor::PhysAlpha(a) = interpolate.x * 0.01f;
+                actor::PhysRate(a) = interpolate.y * 0.01f;
+                int32_t keys = static_cast<int32_t>(interpolate.z);
+                mover::KeyNum(a) = static_cast<uint8_t>(keys & 255);
+                mover::PrevKeyNum(a) = static_cast<uint8_t>(keys >> 8);
+                setPhysics(a, PHYS_MovingBrush, nullptr);
+                actor::bInterpolating(a) = 1;
+            }
+            if (!samePlane(saved.simAnim, actor::SimAnim(a)) || saved.animSequence != actor::AnimSequence(a)) {
+                Plane sim = actor::SimAnim(a);
+                actor::AnimFrame(a) = sim.x * 0.0001f;
+                actor::AnimRate(a) = sim.y * 0.0002f;
+                actor::TweenRate(a) = sim.z * 0.001f;
+                actor::AnimLast(a) = std::abs(sim.w) * 0.0001f;
+                actor::bAnimLoop(a) = sim.w < 0 ? 1 : 0;
+                actor::bAnimFinished(a) = 0;
+            }
+            if (!(saved.location == actor::Location(a))) {
+                Vector target = saved.location;
+                Vector error = actor::Location(a) - target;
+                bool smooth = isPawn(a) && actor::Role(a) == ROLE_SimulatedProxy && actor::Velocity(a).sizeSquared() > 0.0001f && error.sizeSquared() < 10000.0f;
+                if (smooth) {
+                    float startError = error.sizeSquared();
+                    Vector corrected = target;
+                    if (startError > 1600.0f) {
+                        moveSmooth(a, (target - actor::Location(a)) * 0.35f);
+                        if ((actor::Location(a) - target).sizeSquared() > 0.75f * startError) {
+                            corrected = target + (actor::Location(a) - target) * 0.5f;
+                        } else {
+                            corrected = actor::Location(a);
+                        }
+                    } else {
+                        corrected = target + error * 0.15f;
                     }
+                    world.farMoveActor(a, corrected, false, true);
+                } else {
+                    world.farMoveActor(a, target, false, true);
                 }
-                break;
-            case PropType::Array:
-            case PropType::Map:
-            case PropType::FixedArray:
-            case PropType::Pointer:
-                break;
             }
-        }
-
-        void readValue(In& in, Connection& connection, const UProperty* property, uint8_t* address)
-        {
-            switch (property->type) {
-            case PropType::Byte:
-                *address = in.u8();
-                break;
-            case PropType::Int:
-                *reinterpret_cast<uint32_t*>(address) = in.u32();
-                break;
-            case PropType::Bool:
-                *reinterpret_cast<uint32_t*>(address) = in.u8();
-                break;
-            case PropType::Float:
-                *reinterpret_cast<float*>(address) = in.f32();
-                break;
-            case PropType::Name:
-                *reinterpret_cast<Name*>(address) = Name(in.str());
-                break;
-            case PropType::Str:
-            case PropType::String:
-                *reinterpret_cast<std::string*>(address) = in.str();
-                break;
-            case PropType::Object:
-            case PropType::Class:
-                *reinterpret_cast<UObject**>(address) = readRef(in, connection);
-                break;
-            case PropType::Struct:
-                for (UProperty* member : property->structType->properties) {
-                    for (int32_t i = 0; i < member->arrayDim; i++) {
-                        readValue(in, connection, member, address + member->offset + static_cast<size_t>(i) * member->elementSize());
-                    }
-                }
-                break;
-            case PropType::Array:
-            case PropType::Map:
-            case PropType::FixedArray:
-            case PropType::Pointer:
-                break;
+            if (!(saved.rotation == actor::Rotation(a))) {
+                CheckResult hit;
+                world.moveActor(a, {}, saved.rotation, hit, false, false, false, true);
             }
-        }
-
-        bool remoteCallHook(UObject* object, UFunction* function, uint8_t* parameters)
-        {
-            return activeDriver && activeDriver->remoteCall(object, function, parameters);
-        }
-
-        void setNetSpeed(UObject* player)
-        {
-            int32_t speed = player::ConfiguredLanSpeed(player);
-            player::CurrentNetSpeed(player) = speed > 0 ? speed : 20000;
+            if (saved.radius != actor::CollisionRadius(a) || saved.height != actor::CollisionHeight(a)) {
+                actor::CollisionRadius(a) = saved.radius;
+                actor::CollisionHeight(a) = saved.height;
+                world.collisionHash.update(a);
+            }
+            if (saved.collideActors != actor::bCollideActors(a)) {
+                setCollision(a, saved.collideActors != 0, actor::bBlockActors(a) != 0, actor::bBlockPlayers(a) != 0);
+            }
+            if (saved.base != actor::Base(a)) {
+                setBase(a, saved.base, false);
+            }
+            actor::bJustTeleported(a) = 0;
         }
     }
 
-    Driver* active()
+    void Packet::u8(uint8_t value)
     {
-        return activeDriver;
+        data.push_back(value);
     }
 
-    bool isHostUrl(const std::string& map)
+    void Packet::varint(uint32_t value)
     {
-        if (map.empty()) {
-            return false;
+        while (value >= 0x80) {
+            data.push_back(static_cast<uint8_t>(value | 0x80));
+            value >>= 7;
         }
-        if (map.find(':') != std::string::npos || map == "localhost") {
-            return true;
+        data.push_back(static_cast<uint8_t>(value));
+    }
+
+    void Packet::signedVarint(int32_t value)
+    {
+        uint32_t bits = static_cast<uint32_t>(value);
+        varint((bits << 1) ^ (value < 0 ? 0xffffffffu : 0u));
+    }
+
+    void Packet::i32(int32_t value)
+    {
+        uint8_t bytes[4];
+        std::memcpy(bytes, &value, 4);
+        data.insert(data.end(), bytes, bytes + 4);
+    }
+
+    void Packet::f32(float value)
+    {
+        uint8_t bytes[4];
+        std::memcpy(bytes, &value, 4);
+        data.insert(data.end(), bytes, bytes + 4);
+    }
+
+    void Packet::str(std::string_view value)
+    {
+        varint(static_cast<uint32_t>(value.size()));
+        data.insert(data.end(), value.begin(), value.end());
+    }
+
+    void Packet::vector(const Vector& value)
+    {
+        f32(value.x);
+        f32(value.y);
+        f32(value.z);
+    }
+
+    void Packet::rotator(const Rotator& value)
+    {
+        i32(value.pitch);
+        i32(value.yaw);
+        i32(value.roll);
+    }
+
+    PacketReader::PacketReader(const uint8_t* begin, size_t size)
+        : cursor(begin)
+        , end(begin + size)
+    {
+    }
+
+    uint8_t PacketReader::u8()
+    {
+        if (cursor >= end) {
+            failed = true;
+            return 0;
         }
-        int dots = 0;
-        for (char c : map) {
-            if (c == '.') {
-                dots++;
-            } else if (c < '0' || c > '9') {
-                return false;
+        return *cursor++;
+    }
+
+    uint32_t PacketReader::varint()
+    {
+        uint32_t value = 0;
+        for (int shift = 0; shift < 35; shift += 7) {
+            uint8_t byte = u8();
+            value |= static_cast<uint32_t>(byte & 0x7f) << shift;
+            if (!(byte & 0x80)) {
+                return value;
             }
         }
-        return dots == 3;
+        failed = true;
+        return 0;
+    }
+
+    int32_t PacketReader::signedVarint()
+    {
+        uint32_t bits = varint();
+        return static_cast<int32_t>((bits >> 1) ^ (0u - (bits & 1u)));
+    }
+
+    int32_t PacketReader::i32()
+    {
+        if (end - cursor < 4) {
+            failed = true;
+            cursor = end;
+            return 0;
+        }
+        int32_t value;
+        std::memcpy(&value, cursor, 4);
+        cursor += 4;
+        return value;
+    }
+
+    float PacketReader::f32()
+    {
+        if (end - cursor < 4) {
+            failed = true;
+            cursor = end;
+            return 0;
+        }
+        float value;
+        std::memcpy(&value, cursor, 4);
+        cursor += 4;
+        return value;
+    }
+
+    std::string PacketReader::str()
+    {
+        uint32_t size = varint();
+        if (static_cast<size_t>(end - cursor) < size) {
+            failed = true;
+            cursor = end;
+            return {};
+        }
+        std::string value(reinterpret_cast<const char*>(cursor), size);
+        cursor += size;
+        return value;
+    }
+
+    Vector PacketReader::vector()
+    {
+        Vector value;
+        value.x = f32();
+        value.y = f32();
+        value.z = f32();
+        return value;
+    }
+
+    Rotator PacketReader::rotator()
+    {
+        Rotator value;
+        value.pitch = i32();
+        value.yaw = i32();
+        value.roll = i32();
+        return value;
+    }
+
+    bool PacketReader::atEnd() const
+    {
+        return cursor >= end;
+    }
+
+    Driver::Driver(Transport& link, bool isServer)
+        : server(isServer)
+        , transport(link)
+    {
+        const Ini& ini = config::system();
+        if (std::optional<std::string> value = ini.get("IpDrv.TcpNetDriver", "MaxClientRate")) {
+            rate = std::max(std::atoi(value->c_str()), 1000);
+        }
+        if (std::optional<std::string> value = ini.get("IpDrv.TcpNetDriver", "NetServerMaxTickRate")) {
+            tickRate = std::max(static_cast<float>(std::atof(value->c_str())), 1.0f);
+        }
     }
 
     Driver::~Driver()
     {
-        for (auto& connection : connections) {
-            Out body;
-            body.str("");
-            message(*connection, MessageBye, body);
-            flush(*connection);
-        }
-        if (activeDriver == this) {
-            activeDriver = nullptr;
-            vm::setRemoteCallHook(nullptr);
-        }
+        setWorld(nullptr);
     }
 
-    std::unique_ptr<Driver> Driver::listen(uint16_t port, std::string& error)
+    void Driver::setWorld(World* target)
     {
-        std::unique_ptr<Driver> driver(new Driver());
-        driver->isServer = true;
-        if (!driver->listener.open(Socket::Kind::Tcp) || !driver->listener.bind(port) || !driver->listener.listen()) {
-            error = "cannot listen on port " + std::to_string(port);
-            return nullptr;
+        for (auto& [id, connection] : connections) {
+            for (auto& [object, channel] : connection.channels) {
+                channel.cls->destroyValue(channel.shadow);
+                delete[] channel.shadow;
+            }
+            connection.channels.clear();
+            connection.temporaries.clear();
+            connection.waiting.clear();
+            connection.sentObjects.clear();
+            connection.receivedObjects.clear();
+            connection.pawn = nullptr;
+            connection.player = nullptr;
+            connection.joined = false;
+            connection.welcomed = false;
         }
-        driver->listenPort = driver->listener.localPort();
-        activeDriver = driver.get();
-        vm::setRemoteCallHook(remoteCallHook);
-        return driver;
-    }
-
-    std::unique_ptr<Driver> Driver::connect(const std::string& host, uint16_t port, const std::string& options, std::string& error)
-    {
-        uint32_t ip = 0;
-        if (!resolve(host, ip)) {
-            error = "cannot resolve " + host;
-            return nullptr;
+        netIds.clear();
+        actorsById.clear();
+        layouts.clear();
+        if (world) {
+            world->net = nullptr;
         }
-        std::unique_ptr<Driver> driver(new Driver());
-        auto connection = std::make_unique<Connection>();
-        connection->address = { ip, port };
-        if (!connection->socket.open(Socket::Kind::Tcp) || !connection->socket.connect(connection->address)) {
-            error = "cannot connect to " + host + ":" + std::to_string(port);
-            return nullptr;
+        world = target;
+        if (!world) {
+            if (active == this) {
+                active = nullptr;
+                vm::setRemoteCallHook(nullptr);
+            }
+            return;
         }
-        Out body;
-        body.u32(ProtocolVersion);
-        body.str(options);
-        message(*connection, MessageHello, body);
-        driver->connections.push_back(std::move(connection));
-        activeDriver = driver.get();
-        vm::setRemoteCallHook(remoteCallHook);
-        return driver;
-    }
-
-    bool Driver::server() const
-    {
-        return isServer;
-    }
-
-    uint16_t Driver::port() const
-    {
-        return listenPort;
+        world->net = this;
+        active = this;
+        vm::setRemoteCallHook(remoteHook);
     }
 
     size_t Driver::connectionCount() const
@@ -416,721 +432,1264 @@ namespace rune::net {
         return connections.size();
     }
 
-    bool Driver::disconnected() const
+    std::vector<ConnectionStats> Driver::stats() const
     {
-        return !isServer && (connections.empty() || connections.front()->closing);
-    }
-
-    bool Driver::takeWelcome(std::string& map)
-    {
-        if (welcomeMap.empty()) {
-            return false;
+        std::vector<ConnectionStats> result;
+        for (const auto& [id, connection] : connections) {
+            ConnectionStats entry;
+            entry.connection = id;
+            entry.pawn = connection.pawn;
+            entry.bytesSent = connection.endpoint.bytesSent;
+            entry.packetsSent = connection.endpoint.packetsSent;
+            entry.packetsLost = connection.endpoint.packetsLost;
+            entry.messagesResent = connection.endpoint.messagesResent;
+            entry.bytesReceived = connection.bytesReceived;
+            entry.packetsDropped = connection.packetsDropped;
+            entry.channels = connection.channels.size();
+            entry.queuedMessages = connection.endpoint.queuedMessages();
+            result.push_back(entry);
         }
-        map = welcomeMap;
-        welcomeMap.clear();
-        return true;
+        return result;
     }
 
-    std::string Driver::reason() const
+    std::string Driver::playerAddress(UObject* pawn)
     {
-        return connections.empty() ? std::string("connection closed") : connections.front()->options;
+        for (auto& [id, connection] : connections) {
+            if (connection.pawn == pawn) {
+                return transport.address(id);
+            }
+        }
+        return {};
     }
 
-    Connection* Driver::connectionOf(UObject* actor)
+    std::vector<UObject*> Driver::remotePlayers() const
     {
-        for (auto& connection : connections) {
-            if (connection->actor == actor) {
-                return connection.get();
+        std::vector<UObject*> players;
+        for (const auto& [id, connection] : connections) {
+            if (connection.pawn && !connection.pawn->destroyed) {
+                players.push_back(connection.pawn);
+            }
+        }
+        return players;
+    }
+
+    int Driver::playerPing(UObject* pawn)
+    {
+        for (auto& [id, connection] : connections) {
+            if (server ? connection.pawn == pawn : world && world->localPlayer == pawn) {
+                return transport.ping(id);
+            }
+        }
+        return 0;
+    }
+
+    int Driver::playerLoss(UObject* pawn)
+    {
+        for (auto& [id, connection] : connections) {
+            if (server ? connection.pawn == pawn : world && world->localPlayer == pawn) {
+                return transport.loss(id);
+            }
+        }
+        return 0;
+    }
+
+    void Driver::queue(Connection& connection, const Packet& packet)
+    {
+        if (!connection.endpoint.queueReliable(packet.data)) {
+            connection.failed = true;
+        }
+    }
+
+    void Driver::transmit(Connection& connection)
+    {
+        for (const std::vector<uint8_t>& packet : connection.endpoint.flush()) {
+            transport.send(connection.id, packet);
+        }
+    }
+
+    void Driver::retire(Connection& connection)
+    {
+        Endpoint& endpoint = connection.endpoint;
+        for (uint16_t sequence : endpoint.lost) {
+            auto found = connection.retirements.find(sequence);
+            if (found == connection.retirements.end()) {
+                continue;
+            }
+            for (const Retirement& retirement : found->second) {
+                auto known = actorsById.find(retirement.channel);
+                if (known == actorsById.end()) {
+                    continue;
+                }
+                auto channel = connection.channels.find(known->second);
+                if (channel == connection.channels.end() || retirement.entry >= channel->second.lastSequence.size()) {
+                    continue;
+                }
+                if (channel->second.lastSequence[retirement.entry] == sequence) {
+                    channel->second.dirty[retirement.entry] = 1;
+                }
+            }
+            connection.retirements.erase(found);
+        }
+        for (uint16_t sequence : endpoint.acked) {
+            connection.retirements.erase(sequence);
+        }
+        endpoint.lost.clear();
+        endpoint.acked.clear();
+    }
+
+    void Driver::receive(Connection& connection, const std::vector<uint8_t>& data)
+    {
+        if (server && static_cast<double>(data.size()) > connection.inbound) {
+            connection.packetsDropped++;
+            return;
+        }
+        connection.inbound -= static_cast<double>(data.size());
+        connection.bytesReceived += data.size();
+        Endpoint::Received received;
+        if (!connection.endpoint.receive(data.data(), data.size(), received)) {
+            connection.failed = true;
+            return;
+        }
+        for (const std::vector<uint8_t>& message : received.messages) {
+            handle(connection, message);
+        }
+        if (!received.fresh) {
+            return;
+        }
+        unresolved = false;
+        for (const std::vector<uint8_t>& item : received.items) {
+            handle(connection, item);
+        }
+        if (server || !unresolved) {
+            connection.endpoint.accept(received.sequence);
+        }
+    }
+
+    void Driver::welcome(Connection& connection)
+    {
+        Packet out;
+        out.u8(MessageWelcome);
+        std::string speed = urlOption(world->url, "Speed");
+        out.str(world->url.substr(0, world->url.find('?')) + (speed.empty() ? std::string() : "?Speed=" + speed));
+        queue(connection, out);
+    }
+
+    void Driver::join(const std::string& options)
+    {
+        for (auto& [id, connection] : connections) {
+            Packet out;
+            out.u8(MessageJoin);
+            out.str(options);
+            queue(connection, out);
+            connection.joined = true;
+        }
+    }
+
+    void Driver::drop(Connection& connection, bool notify)
+    {
+        if (notify) {
+            transport.close(connection.id);
+        }
+        UObject* pawn = connection.pawn;
+        connection.pawn = nullptr;
+        for (auto& [object, channel] : connection.channels) {
+            channel.cls->destroyValue(channel.shadow);
+            delete[] channel.shadow;
+        }
+        connection.channels.clear();
+        uint32_t id = connection.id;
+        connections.erase(id);
+        if (pawn && !pawn->destroyed && world) {
+            world->destroy(pawn);
+        }
+    }
+
+    void Driver::tick(float deltaSeconds)
+    {
+        double seconds = static_cast<double>(deltaSeconds);
+        time += seconds;
+        for (auto& [id, connection] : connections) {
+            connection.endpoint.update(time, seconds, rate);
+            connection.inbound = std::min(connection.inbound + MaxIncomingRate * seconds, static_cast<double>(MaxIncomingRate));
+        }
+        for (Event& event : transport.poll()) {
+            if (event.kind == Event::Kind::Connected) {
+                if (server && connections.size() >= MaxConnections) {
+                    transport.close(event.connection);
+                    continue;
+                }
+                Connection& connection = connections[event.connection];
+                connection.id = event.connection;
+                connection.created = time;
+                connection.endpoint.update(time, 0, rate);
+                if (!server) {
+                    Packet out;
+                    out.u8(MessageHello);
+                    out.varint(ProtocolVersion);
+                    queue(connection, out);
+                }
+                continue;
+            }
+            if (event.kind == Event::Kind::Disconnected && !server) {
+                closed = true;
+                if (failure.empty()) {
+                    failure = "Connection to the server was lost";
+                }
+                continue;
+            }
+            auto found = connections.find(event.connection);
+            if (found == connections.end()) {
+                continue;
+            }
+            if (event.kind == Event::Kind::Disconnected) {
+                drop(found->second, false);
+                continue;
+            }
+            receive(found->second, event.data);
+        }
+        std::vector<uint32_t> failed;
+        for (auto& [id, connection] : connections) {
+            if (connection.failed || (server && !connection.joined && time - connection.created > PendingTimeout)) {
+                failed.push_back(id);
+            }
+        }
+        for (uint32_t id : failed) {
+            drop(connections.at(id), true);
+            if (!server) {
+                closed = true;
+                if (failure.empty()) {
+                    failure = "Connection to the server failed";
+                }
+            }
+        }
+        for (auto& [id, connection] : connections) {
+            retire(connection);
+        }
+        if (world && !closed) {
+            replicate();
+        }
+        for (auto& [id, connection] : connections) {
+            transmit(connection);
+        }
+    }
+
+    void Driver::replicate()
+    {
+        if (server) {
+            for (auto& [id, connection] : connections) {
+                if (connection.greeted && !connection.welcomed) {
+                    connection.welcomed = true;
+                    welcome(connection);
+                }
+            }
+            if (lastReplication >= 0 && time - lastReplication < 1.0 / static_cast<double>(tickRate) - 0.001) {
+                return;
+            }
+            lastReplication = time;
+        }
+        std::vector<uint32_t> ids;
+        for (auto& [id, connection] : connections) {
+            if (connection.joined) {
+                ids.push_back(id);
+            }
+        }
+        for (uint32_t id : ids) {
+            auto found = connections.find(id);
+            if (found == connections.end()) {
+                continue;
+            }
+            Connection& connection = found->second;
+            if (!server) {
+                UObject* pawn = world->localPlayer;
+                auto channel = pawn ? connection.channels.find(pawn) : connection.channels.end();
+                if (channel != connection.channels.end()) {
+                    replicateActor(connection, channel->second);
+                }
+                continue;
+            }
+            if (!connection.pawn || connection.pawn->destroyed) {
+                drop(connection, true);
+                continue;
+            }
+            replicateConnection(connection);
+        }
+    }
+
+    void Driver::handle(Connection& connection, const std::vector<uint8_t>& data)
+    {
+        PacketReader in(data.data(), data.size());
+        uint8_t type = in.u8();
+        if (server) {
+            if (type == MessageHello) {
+                handleHello(connection, in);
+            } else if (type == MessageJoin && connection.greeted && !connection.joined && world) {
+                handleJoin(connection, in);
+            } else if (connection.joined && world) {
+                if (type == MessageDefine) {
+                    handleDefine(connection, in);
+                } else if (type == MessageActor) {
+                    handleActor(connection, in);
+                } else if (type == MessageCall) {
+                    handleCall(connection, in);
+                }
+            }
+            return;
+        }
+        if (type == MessageWelcome) {
+            handleWelcome(in);
+        } else if (type == MessageFailure) {
+            failure = in.str();
+            closed = true;
+        } else if (connection.joined && world) {
+            if (type == MessageDefine) {
+                handleDefine(connection, in);
+            } else if (type == MessageActor) {
+                handleActor(connection, in);
+            } else if (type == MessageClose) {
+                handleClose(in);
+            } else if (type == MessageCall) {
+                handleCall(connection, in);
+            }
+        }
+    }
+
+    void Driver::handleHello(Connection& connection, PacketReader& in)
+    {
+        uint32_t version = in.varint();
+        if (in.failed || version != ProtocolVersion) {
+            Packet out;
+            out.u8(MessageFailure);
+            out.str("Incompatible game version");
+            queue(connection, out);
+            return;
+        }
+        connection.greeted = true;
+    }
+
+    void Driver::handleWelcome(PacketReader& in)
+    {
+        std::string url = in.str();
+        if (in.failed) {
+            return;
+        }
+        welcomeUrl = url;
+        for (auto& [id, connection] : connections) {
+            connection.joined = false;
+        }
+    }
+
+    void Driver::handleJoin(Connection& connection, PacketReader& in)
+    {
+        std::string options = in.str();
+        if (in.failed || !world->gameInfo) {
+            return;
+        }
+        auto fail = [&](const std::string& message) {
+            Packet out;
+            out.u8(MessageFailure);
+            out.str(message);
+            queue(connection, out);
+        };
+        vm::Call preLogin(world->gameInfo, Name("PreLogin"));
+        if (preLogin.valid()) {
+            preLogin.s(options).s(transport.address(connection.id)).s("").s("").run();
+            std::string error = *reinterpret_cast<std::string*>(preLogin.parameter(2));
+            if (!error.empty()) {
+                fail(error);
+                return;
+            }
+        }
+        std::string className = optionValue(options, "Class");
+        size_t dot = className.find('.');
+        bool knownClass = dot != std::string::npos && objects::findLinker(Name(className.substr(0, dot)));
+        UClass* playerClass = knownClass ? objects::findClass(className) : nullptr;
+        std::string loginOptions = options;
+        if (!className.empty() && (!playerClass || !playerClass->isChildOf(engineClasses().playerPawn))) {
+            UClass* fallback = cast<UClass>(gameinfo::DefaultPlayerClass(world->gameInfo));
+            loginOptions += "?Class=" + (fallback ? fallback->pathName() : std::string());
+        }
+        objects::flushLoads();
+        UObject* player = objects::newObject(objects::intrinsicClass(Name("NetConnection")), objects::packageObject(Name("Transient")), Name(), 0);
+        player::CurrentNetSpeed(player) = rate;
+        std::string error;
+        UObject* pawn = world->spawnPlayActor(player, ROLE_AutonomousProxy, loginOptions, error);
+        if (!pawn) {
+            fail(error.empty() ? std::string("Login failed") : error);
+            return;
+        }
+        connection.player = player;
+        connection.pawn = pawn;
+        connection.joined = true;
+    }
+
+    void Driver::handleDefine(Connection& connection, PacketReader& in)
+    {
+        uint32_t id = in.varint();
+        bool isClass = in.u8() != 0;
+        std::string path = in.str();
+        if (in.failed || id != connection.receivedObjects.size() + 1 || id > MaxDefinitions) {
+            return;
+        }
+        UObject* object = nullptr;
+        size_t dot = path.find('.');
+        bool known = dot != std::string::npos && objects::findLinker(Name(path.substr(0, dot)));
+        if (!server || known) {
+            if (isClass) {
+                object = objects::findClass(path);
+            } else {
+                object = objects::loadObject(path, nullptr);
+            }
+            objects::flushLoads();
+        }
+        connection.receivedObjects.push_back(object);
+    }
+
+    const ClassLayout& Driver::layout(UClass* cls)
+    {
+        auto found = layouts.find(cls);
+        if (found != layouts.end()) {
+            return found->second;
+        }
+        objects::ensureLoaded(cls);
+        cls->linkClass();
+        ClassLayout result;
+        static const Name animationNames[] = { Name("SimAnim"), Name("AnimMinRate"), Name("SimBlendAnim"), Name("BlendAnimMinRate") };
+        for (UProperty* property : cls->properties) {
+            if (!(property->propertyFlags & CPF_Net)) {
+                continue;
+            }
+            RepCondition condition;
+            condition.owner = cast<UClass>(property->outer);
+            condition.offset = property->replicationOffset;
+            condition.animation = condition.owner == engineClasses().actor && std::find(std::begin(animationNames), std::end(animationNames), property->name) != std::end(animationNames);
+            if (!condition.owner) {
+                continue;
+            }
+            size_t slot = 0;
+            while (slot < result.conditions.size() && !(result.conditions[slot].owner == condition.owner && result.conditions[slot].offset == condition.offset && result.conditions[slot].animation == condition.animation)) {
+                slot++;
+            }
+            if (slot == result.conditions.size()) {
+                objects::ensureLoaded(condition.owner);
+                result.conditions.push_back(condition);
+            }
+            for (int32_t i = 0; i < property->arrayDim; i++) {
+                RepEntry entry;
+                entry.property = property;
+                entry.offset = property->offset + static_cast<size_t>(i) * property->elementSize();
+                entry.condition = slot;
+                entry.wireIndex = static_cast<uint32_t>(result.entries.size());
+                result.entries.push_back(entry);
+            }
+        }
+        static const Name nameRole("Role");
+        static const Name nameRemoteRole("RemoteRole");
+        RepEntry* role = nullptr;
+        RepEntry* remoteRole = nullptr;
+        for (RepEntry& entry : result.entries) {
+            if (entry.property->outer == engineClasses().actor && entry.property->name == nameRole) {
+                role = &entry;
+            } else if (entry.property->outer == engineClasses().actor && entry.property->name == nameRemoteRole) {
+                remoteRole = &entry;
+            }
+        }
+        if (role && remoteRole) {
+            std::swap(role->wireIndex, remoteRole->wireIndex);
+        }
+        for (UClass* current = cls; current; current = current->superClass()) {
+            objects::ensureLoaded(current);
+            for (UField* child = current->children; child; child = child->next) {
+                objects::ensureLoaded(child);
+                UFunction* function = cast<UFunction>(child);
+                if (function && (rootFunction(function)->functionFlags & FUNC_Net) && std::find(result.functions.begin(), result.functions.end(), function->name) == result.functions.end()) {
+                    result.functions.push_back(function->name);
+                }
+            }
+        }
+        std::sort(result.functions.begin(), result.functions.end(), [](Name a, Name b) {
+            return a.str() < b.str();
+        });
+        return layouts.emplace(cls, std::move(result)).first->second;
+    }
+
+    Connection* Driver::connectionOf(UObject* a)
+    {
+        for (auto& [id, connection] : connections) {
+            if (connection.pawn == a) {
+                return &connection;
             }
         }
         return nullptr;
     }
 
-    void Driver::attach(World* target)
+    bool Driver::owns(const Connection& connection, UObject* a) const
     {
-        world = target;
-        for (auto& connection : connections) {
-            connection->channels.clear();
-            connection->byId.clear();
-            connection->tornOff.clear();
-            connection->actor = nullptr;
-            if (isServer) {
-                connection->joined = false;
-                if (connection->welcomed && world) {
-                    Out body;
-                    body.str(world->url.substr(0, world->url.find('?')));
-                    message(*connection, MessageWelcome, body);
-                }
-            }
+        UObject* top = topOwner(a);
+        if (server) {
+            return connection.pawn && top == connection.pawn;
         }
+        return world->localPlayer && top == world->localPlayer;
     }
 
-    bool Driver::waitForWelcome(double seconds, std::string& map, std::string& error)
+    bool Driver::evaluate(UObject* a, const RepCondition& condition)
     {
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
-        while (std::chrono::steady_clock::now() < deadline) {
-            if (connections.empty()) {
-                break;
-            }
-            Connection& connection = *connections.front();
-            flush(connection);
-            receive(connection);
-            if (connection.closing) {
-                error = connection.options.empty() ? "connection lost" : connection.options;
-                return false;
-            }
-            if (!welcomeMap.empty()) {
-                map = welcomeMap;
-                welcomeMap.clear();
-                return true;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (condition.animation) {
+            return actor::DrawType(a) == DT_Mesh && actor::RemoteRole(a) <= ROLE_SimulatedProxy && actor::Role(a) == ROLE_Authority && (!actor::bNetOwner(a) || !actor::bClientAnim(a));
         }
-        error = "no answer from server";
-        return false;
-    }
-
-    void Driver::join()
-    {
-        if (connections.empty()) {
-            return;
-        }
-        message(*connections.front(), MessageJoin, Out {});
-        flush(*connections.front());
-    }
-
-    void Driver::tick(float deltaSeconds)
-    {
-        static const Name nameLogout("Logout");
-        time += static_cast<double>(deltaSeconds);
-        if (isServer) {
-            acceptConnections();
-        }
-        for (size_t i = 0; i < connections.size(); i++) {
-            receive(*connections[i]);
-        }
-        if (isServer) {
-            if (time >= nextReplication) {
-                nextReplication = time + ReplicationInterval;
-                replicateServer();
-            }
-        } else {
-            replicateClient();
-        }
-        for (auto it = connections.begin(); it != connections.end();) {
-            Connection& connection = **it;
-            flush(connection);
-            if (isServer && connection.closing) {
-                if (world && connection.actor && !connection.actor->destroyed) {
-                    UObject* pawn = connection.actor;
-                    if (world->gameInfo) {
-                        vm::Call(world->gameInfo, nameLogout).obj(pawn).run();
-                    }
-                    if (!pawn->destroyed) {
-                        world->destroy(pawn);
-                    }
-                }
-                objects::destroyObject(connection.player);
-                it = connections.erase(it);
-                continue;
-            }
-            ++it;
-        }
-    }
-
-    void Driver::acceptConnections()
-    {
-        for (int i = 0; i < 8; i++) {
-            auto connection = std::make_unique<Connection>();
-            if (!listener.accept(connection->socket, connection->address)) {
-                return;
-            }
-            connections.push_back(std::move(connection));
-        }
-    }
-
-    void Driver::receive(Connection& connection)
-    {
-        uint8_t buffer[65536];
-        for (;;) {
-            int64_t count = connection.socket.receive(buffer, sizeof(buffer));
-            if (count <= 0) {
-                break;
-            }
-            connection.input.insert(connection.input.end(), buffer, buffer + count);
-        }
-        if (connection.socket.failed()) {
-            connection.closing = true;
-        }
-        size_t position = 0;
-        while (connection.input.size() - position >= 5 && !connection.closing) {
-            uint32_t size = static_cast<uint32_t>(connection.input[position]) | static_cast<uint32_t>(connection.input[position + 1]) << 8 | static_cast<uint32_t>(connection.input[position + 2]) << 16 | static_cast<uint32_t>(connection.input[position + 3]) << 24;
-            if (size > MaxMessage) {
-                connection.closing = true;
-                break;
-            }
-            if (connection.input.size() - position < 5 + static_cast<size_t>(size)) {
-                break;
-            }
-            uint8_t type = connection.input[position + 4];
-            std::vector<uint8_t> body(connection.input.begin() + static_cast<ptrdiff_t>(position + 5), connection.input.begin() + static_cast<ptrdiff_t>(position + 5 + size));
-            position += 5 + size;
-            try {
-                process(connection, type, body.data(), body.size());
-            } catch (const std::exception& error) {
-                std::fprintf(stderr, "bad network message %u: %s\n", type, error.what());
-                connection.closing = true;
-            }
-        }
-        connection.input.erase(connection.input.begin(), connection.input.begin() + static_cast<ptrdiff_t>(position));
-    }
-
-    void Driver::flush(Connection& connection)
-    {
-        while (!connection.output.empty()) {
-            int64_t sent = connection.socket.send(connection.output.data(), connection.output.size());
-            if (sent <= 0) {
-                break;
-            }
-            connection.output.erase(connection.output.begin(), connection.output.begin() + static_cast<ptrdiff_t>(sent));
-        }
-        if (connection.socket.failed()) {
-            connection.closing = true;
-        }
-    }
-
-    void Driver::process(Connection& connection, uint8_t type, const uint8_t* data, size_t size)
-    {
-        static const Name namePreLogin("PreLogin");
-        In in { data, size };
-        switch (type) {
-        case MessageHello: {
-            if (!isServer || connection.welcomed) {
-                return;
-            }
-            uint32_t version = in.u32();
-            connection.options = in.str();
-            std::string error;
-            if (version != ProtocolVersion) {
-                error = "protocol mismatch";
-            } else if (world && world->gameInfo) {
-                vm::Call preLogin(world->gameInfo, namePreLogin);
-                if (preLogin.valid()) {
-                    preLogin.s(connection.options).s(ipText(connection.address.ip)).s("").s("").run();
-                    error = *reinterpret_cast<std::string*>(preLogin.parameter(2));
-                }
-            }
-            if (!error.empty()) {
-                Out body;
-                body.str(error);
-                message(connection, MessageBye, body);
-                connection.closing = true;
-                return;
-            }
-            connection.welcomed = true;
-            Out body;
-            body.str(world ? world->url.substr(0, world->url.find('?')) : std::string());
-            message(connection, MessageWelcome, body);
-            return;
-        }
-        case MessageWelcome:
-            if (!isServer) {
-                welcomeMap = in.str();
-            }
-            return;
-        case MessageJoin:
-            if (isServer && connection.welcomed && !connection.joined) {
-                login(connection);
-            }
-            return;
-        case MessageOpen:
-            if (!isServer) {
-                receiveOpen(connection, data, size);
-            }
-            return;
-        case MessageUpdate:
-            receiveUpdate(connection, data, size);
-            return;
-        case MessageClose:
-            if (!isServer) {
-                receiveClose(connection, data, size);
-            }
-            return;
-        case MessageCall:
-            receiveCall(connection, data, size);
-            return;
-        case MessagePossess:
-            if (!isServer) {
-                receivePossess(connection, data, size);
-            }
-            return;
-        case MessageBye:
-            connection.options = in.str();
-            connection.closing = true;
-            return;
-        default:
-            throw std::runtime_error("unknown message type");
-        }
-    }
-
-    void Driver::login(Connection& connection)
-    {
-        static const Name nameNetConnection("NetConnection");
-        static const Name nameTransient("Transient");
-        if (!world) {
-            return;
-        }
-        if (!connection.player) {
-            connection.player = objects::newObject(objects::intrinsicClass(nameNetConnection), objects::packageObject(nameTransient), Name(), 0);
-        }
-        setNetSpeed(connection.player);
-        std::string error;
-        UObject* pawn = world->spawnPlayActor(connection.player, ROLE_AutonomousProxy, connection.options, error);
-        if (!pawn) {
-            Out body;
-            body.str(error.empty() ? "login failed" : error);
-            message(connection, MessageBye, body);
-            connection.closing = true;
-            return;
-        }
-        connection.joined = true;
-        connection.actor = pawn;
-        openChannel(connection, pawn);
-        Channel& channel = connection.channels[pawn];
-        replicate(connection, channel, true);
-        Out body;
-        body.u32(channel.id);
-        message(connection, MessagePossess, body);
-    }
-
-    bool Driver::relevant(Connection& connection, UObject* actor, int depth)
-    {
-        UObject* viewer = connection.actor;
-        if (actor::bAlwaysRelevant(actor) || !viewer) {
-            return actor::bAlwaysRelevant(actor) != 0;
-        }
-        if (actor == viewer || ownedBy(actor, viewer) || actor == actor::Instigator(viewer)) {
-            return true;
-        }
-        UObject* owner = actor::Owner(actor);
-        if (owner && owner != actor && depth < 32 && (actor::Base(actor) == owner || actor::AttachParent(actor) == owner) && !actor::bOnlyOwnerSee(actor)) {
-            return relevant(connection, owner, depth + 1);
-        }
-        if ((actor::bHidden(actor) || actor::bOnlyOwnerSee(actor)) && !actor::bBlockPlayers(actor) && !actor::AmbientSound(actor)) {
+        if (condition.offset >= condition.owner->script.size()) {
             return false;
         }
-        Vector eye = actor::Location(viewer);
-        if (isPawn(viewer)) {
-            eye.z += pawn::BaseEyeHeight(viewer);
-        }
-        return world->fastLineCheck(actor::Location(actor), eye);
+        Frame frame;
+        frame.object = a;
+        frame.node = condition.owner;
+        frame.code = condition.owner->script.data() + condition.offset;
+        uint32_t value = 0;
+        frame.step(a, &value);
+        return value != 0;
     }
 
-    void Driver::openChannel(Connection& connection, UObject* actor)
+    bool Driver::mappable(const Connection& connection, UObject* object) const
     {
-        Channel channel;
-        channel.id = connection.nextId++;
-        channel.actor = actor;
-        channel.lastRelevant = time;
-        Out body;
-        body.u32(channel.id);
-        bool existing = actor::bStatic(actor) || actor::bNoDelete(actor);
-        body.u8(existing ? 1 : 0);
-        body.str(existing ? actor->pathName() : actor->cls->pathName());
-        body.f32(actor::Location(actor).x);
-        body.f32(actor::Location(actor).y);
-        body.f32(actor::Location(actor).z);
-        body.u32(static_cast<uint32_t>(actor::Rotation(actor).pitch));
-        body.u32(static_cast<uint32_t>(actor::Rotation(actor).yaw));
-        body.u32(static_cast<uint32_t>(actor::Rotation(actor).roll));
-        uint8_t remoteRole = actor::RemoteRole(actor);
-        if (remoteRole == ROLE_AutonomousProxy && topOwner(actor) != connection.actor) {
-            remoteRole = ROLE_SimulatedProxy;
+        if (!object || object->destroyed) {
+            return true;
         }
-        body.u8(remoteRole);
-        message(connection, MessageOpen, body);
-        connection.byId[channel.id] = actor;
-        connection.channels[actor] = std::move(channel);
+        if (isActor(object) && !persistent(object)) {
+            return netIds.count(object) && (!server || connection.channels.count(object));
+        }
+        return true;
     }
 
-    void Driver::closeChannel(Connection& connection, UObject* actor, bool keepActor)
+    bool Driver::writeObject(Packet& out, Connection& connection, UObject* object)
     {
-        auto it = connection.channels.find(actor);
-        if (it == connection.channels.end()) {
-            return;
+        if (!object || object->destroyed) {
+            out.u8(RefNone);
+            return true;
         }
-        Out body;
-        body.u32(it->second.id);
-        body.u8(keepActor ? 1 : 0);
-        message(connection, MessageClose, body);
-        connection.byId.erase(it->second.id);
-        connection.channels.erase(it);
+        if (isActor(object) && !persistent(object)) {
+            auto found = netIds.find(object);
+            if (found == netIds.end() || (server && !connection.channels.count(object))) {
+                out.u8(RefNone);
+                return false;
+            }
+            out.u8(RefActor);
+            out.varint(found->second);
+            return true;
+        }
+        bool isClass = cast<UClass>(object) != nullptr;
+        if (!object->linker && !isClass) {
+            out.u8(RefNone);
+            return true;
+        }
+        auto found = connection.sentObjects.find(object);
+        if (found == connection.sentObjects.end()) {
+            uint32_t id = static_cast<uint32_t>(connection.sentObjects.size() + 1);
+            found = connection.sentObjects.emplace(object, id).first;
+            Packet define;
+            define.u8(MessageDefine);
+            define.varint(id);
+            define.u8(isClass ? 1 : 0);
+            define.str(object->pathName());
+            queue(connection, define);
+        }
+        out.u8(RefStatic);
+        out.varint(found->second);
+        return true;
     }
 
-    void Driver::actorDestroyed(UObject* actor)
+    UObject* Driver::readObject(PacketReader& in, Connection& connection)
     {
-        for (auto& connection : connections) {
-            connection->tornOff.erase(actor);
-            if (isServer) {
-                closeChannel(*connection, actor, false);
-            } else {
-                auto it = connection->channels.find(actor);
-                if (it != connection->channels.end()) {
-                    connection->byId.erase(it->second.id);
-                    connection->channels.erase(it);
-                }
+        uint8_t kind = in.u8();
+        if (kind == RefStatic) {
+            uint32_t id = in.varint();
+            if (id == 0 || id > connection.receivedObjects.size()) {
+                unresolved = true;
+                return nullptr;
             }
-            if (connection->actor == actor) {
-                connection->actor = nullptr;
-            }
+            return connection.receivedObjects[id - 1];
         }
+        if (kind == RefActor) {
+            uint32_t id = in.varint();
+            auto found = actorsById.find(id);
+            if (found == actorsById.end()) {
+                unresolved = unresolved || !connection.dead.count(id);
+                return nullptr;
+            }
+            if (found->second->destroyed) {
+                return nullptr;
+            }
+            return found->second;
+        }
+        return nullptr;
     }
 
-    void Driver::replicate(Connection& connection, Channel& channel, bool toClient)
+    bool Driver::writeValue(Packet& out, Connection& connection, UProperty* property, const uint8_t* data)
     {
-        UObject* actor = channel.actor;
-        uint8_t remoteRole = actor::RemoteRole(actor);
-        if (toClient) {
-            bool owner = topOwner(actor) == connection.actor;
-            actor::bNetOwner(actor) = owner ? 1 : 0;
-            actor::bNetInitial(actor) = channel.initial ? 1 : 0;
-            actor::bNetRelevant(actor) = 1;
-            actor::bNetSee(actor) = 1;
-            actor::bNetHear(actor) = 1;
-            actor::bNetFeel(actor) = 1;
-            actor::bSimulatedPawn(actor) = isPawn(actor) && remoteRole == ROLE_SimulatedProxy ? 1 : 0;
-            if (remoteRole == ROLE_AutonomousProxy && !owner) {
-                actor::RemoteRole(actor) = ROLE_SimulatedProxy;
-                actor::bSimulatedPawn(actor) = isPawn(actor) ? 1 : 0;
+        static const Name nameVector("Vector");
+        static const Name nameRotator("Rotator");
+        static const Name namePlane("Plane");
+        switch (property->type) {
+        case PropType::Byte:
+            out.u8(*data);
+            return true;
+        case PropType::Int:
+            out.signedVarint(*reinterpret_cast<const int32_t*>(data));
+            return true;
+        case PropType::Bool:
+            out.u8(*reinterpret_cast<const uint32_t*>(data) ? 1 : 0);
+            return true;
+        case PropType::Float:
+            out.f32(*reinterpret_cast<const float*>(data));
+            return true;
+        case PropType::Name:
+            out.str(reinterpret_cast<const Name*>(data)->str());
+            return true;
+        case PropType::Str:
+        case PropType::String:
+            out.str(*reinterpret_cast<const std::string*>(data));
+            return true;
+        case PropType::Object:
+        case PropType::Class:
+            return writeObject(out, connection, *reinterpret_cast<UObject* const*>(data));
+        case PropType::Struct: {
+            if (property->structType->name == nameVector) {
+                const Vector& value = *reinterpret_cast<const Vector*>(data);
+                out.signedVarint(quantize(value.x));
+                out.signedVarint(quantize(value.y));
+                out.signedVarint(quantize(value.z));
+                return true;
             }
-        }
-        std::unordered_map<const UField*, bool> conditions;
-        Out entries;
-        uint16_t count = 0;
-        const std::vector<UProperty*>& properties = actor->cls->properties;
-        for (size_t index = 0; index < properties.size(); index++) {
-            UProperty* property = properties[index];
-            if (!(property->propertyFlags & CPF_Net)) {
-                continue;
-            }
-            UClass* owner = ownerClass(property);
-            auto known = conditions.find(property);
-            bool send = false;
-            if (known != conditions.end()) {
-                send = known->second;
-            } else {
-                send = condition(actor, owner ? static_cast<UField*>(owner) : property, property->replicationOffset);
-                conditions[property] = send;
-            }
-            if (!send) {
-                continue;
-            }
-            for (int32_t element = 0; element < property->arrayDim; element++) {
-                size_t offset = property->offset + static_cast<size_t>(element) * property->elementSize();
-                Out value;
-                bool resolved = true;
-                writeValue(value, connection, property, actor->data + offset, resolved);
-                if (!resolved) {
-                    continue;
-                }
-                uint32_t key = static_cast<uint32_t>(index) << 8 | static_cast<uint32_t>(element);
-                auto sent = channel.sent.find(key);
-                if (sent == channel.sent.end()) {
-                    Out defaults;
-                    bool defaultResolved = true;
-                    writeValue(defaults, connection, property, actor->cls->defaultObject->data + offset, defaultResolved);
-                    bool spawnedByClass = !actor::bStatic(actor) && !actor::bNoDelete(actor);
-                    if (spawnedByClass && defaultResolved && defaults.data == value.data) {
-                        channel.sent[key] = value.data;
-                        continue;
+            if (property->structType->name == nameRotator) {
+                const Rotator& value = *reinterpret_cast<const Rotator*>(data);
+                uint8_t parts[3] = { static_cast<uint8_t>(value.pitch >> 8), static_cast<uint8_t>(value.yaw >> 8), static_cast<uint8_t>(value.roll >> 8) };
+                uint8_t mask = 0;
+                for (int i = 0; i < 3; i++) {
+                    if (parts[i]) {
+                        mask |= static_cast<uint8_t>(1 << i);
                     }
-                } else if (sent->second == value.data) {
-                    continue;
                 }
-                channel.sent[key] = value.data;
-                entries.u16(static_cast<uint16_t>(index));
-                entries.u8(static_cast<uint8_t>(element));
-                entries.bytes(value.data);
-                count++;
-            }
-        }
-        if (toClient) {
-            actor::RemoteRole(actor) = remoteRole;
-            actor::bNetInitial(actor) = 0;
-        }
-        channel.initial = false;
-        if (count == 0) {
-            return;
-        }
-        Out body;
-        body.u32(channel.id);
-        body.u16(count);
-        body.bytes(entries.data);
-        message(connection, MessageUpdate, body);
-    }
-
-    void Driver::replicateServer()
-    {
-        if (!world) {
-            return;
-        }
-        std::vector<UObject*> actors = world->actors;
-        for (auto& owned : connections) {
-            Connection& connection = *owned;
-            if (!connection.joined || connection.closing) {
-                continue;
-            }
-            for (UObject* actor : actors) {
-                if (!actor || actor->destroyed || actor::RemoteRole(actor) == ROLE_None || connection.tornOff.count(actor)) {
-                    continue;
-                }
-                bool isRelevant = relevant(connection, actor);
-                auto it = connection.channels.find(actor);
-                if (it == connection.channels.end()) {
-                    if (!isRelevant) {
-                        continue;
+                out.u8(mask);
+                for (int i = 0; i < 3; i++) {
+                    if (parts[i]) {
+                        out.u8(parts[i]);
                     }
-                    openChannel(connection, actor);
-                    it = connection.channels.find(actor);
-                } else if (isRelevant) {
-                    it->second.lastRelevant = time;
-                } else if (time - it->second.lastRelevant > RelevantTimeout) {
-                    closeChannel(connection, actor, false);
-                    continue;
                 }
-                Channel& channel = it->second;
-                if (time < channel.nextUpdate) {
-                    continue;
+                return true;
+            }
+            if (property->structType->name == namePlane) {
+                const Plane& value = *reinterpret_cast<const Plane*>(data);
+                out.signedVarint(quantize(value.x));
+                out.signedVarint(quantize(value.y));
+                out.signedVarint(quantize(value.z));
+                out.signedVarint(quantize(value.w));
+                return true;
+            }
+            bool mapped = true;
+            for (UProperty* inner : property->structType->properties) {
+                for (int32_t i = 0; i < inner->arrayDim; i++) {
+                    mapped = writeValue(out, connection, inner, data + inner->offset + static_cast<size_t>(i) * inner->elementSize()) && mapped;
                 }
-                float frequency = actor::NetUpdateFrequency(actor);
-                channel.nextUpdate = time + (frequency > 0 ? 1.0 / static_cast<double>(frequency) : 0.0);
-                replicate(connection, channel, true);
-                if (actor::bNetTemporary(actor)) {
-                    connection.tornOff.insert(actor);
-                    closeChannel(connection, actor, true);
+            }
+            return mapped;
+        }
+        case PropType::Array:
+        case PropType::Map:
+        case PropType::FixedArray:
+        case PropType::Pointer:
+            return true;
+        }
+        return true;
+    }
+
+    void Driver::readValue(PacketReader& in, Connection& connection, UProperty* property, uint8_t* data)
+    {
+        static const Name nameVector("Vector");
+        static const Name nameRotator("Rotator");
+        static const Name namePlane("Plane");
+        switch (property->type) {
+        case PropType::Byte:
+            *data = in.u8();
+            return;
+        case PropType::Int:
+            *reinterpret_cast<int32_t*>(data) = in.signedVarint();
+            return;
+        case PropType::Bool:
+            *reinterpret_cast<uint32_t*>(data) = in.u8() ? 1 : 0;
+            return;
+        case PropType::Float: {
+            float value = in.f32();
+            *reinterpret_cast<float*>(data) = server && !std::isfinite(value) ? 0.0f : value;
+            return;
+        }
+        case PropType::Name: {
+            std::string text = in.str();
+            *reinterpret_cast<Name*>(data) = server ? Name::find(text) : Name(text);
+            return;
+        }
+        case PropType::Str:
+        case PropType::String:
+            *reinterpret_cast<std::string*>(data) = in.str();
+            return;
+        case PropType::Object:
+        case PropType::Class: {
+            UObject* value = readObject(in, connection);
+            if (value && property->objectClass && !value->isA(property->objectClass)) {
+                value = nullptr;
+            }
+            if (value && property->type == PropType::Class) {
+                UClass* cls = cast<UClass>(value);
+                if (!cls || (property->metaClass && !cls->isChildOf(property->metaClass))) {
+                    value = nullptr;
+                }
+            }
+            *reinterpret_cast<UObject**>(data) = value;
+            return;
+        }
+        case PropType::Struct:
+            if (property->structType->name == nameVector) {
+                Vector& value = *reinterpret_cast<Vector*>(data);
+                value.x = static_cast<float>(in.signedVarint());
+                value.y = static_cast<float>(in.signedVarint());
+                value.z = static_cast<float>(in.signedVarint());
+                return;
+            }
+            if (property->structType->name == nameRotator) {
+                Rotator& value = *reinterpret_cast<Rotator*>(data);
+                uint8_t mask = in.u8();
+                int32_t* parts[3] = { &value.pitch, &value.yaw, &value.roll };
+                for (int i = 0; i < 3; i++) {
+                    *parts[i] = (mask & (1 << i)) ? static_cast<int32_t>(in.u8()) << 8 : 0;
+                }
+                return;
+            }
+            if (property->structType->name == namePlane) {
+                Plane& value = *reinterpret_cast<Plane*>(data);
+                value.x = static_cast<float>(in.signedVarint());
+                value.y = static_cast<float>(in.signedVarint());
+                value.z = static_cast<float>(in.signedVarint());
+                value.w = static_cast<float>(in.signedVarint());
+                return;
+            }
+            for (UProperty* inner : property->structType->properties) {
+                for (int32_t i = 0; i < inner->arrayDim; i++) {
+                    readValue(in, connection, inner, data + inner->offset + static_cast<size_t>(i) * inner->elementSize());
+                }
+            }
+            return;
+        case PropType::Array:
+        case PropType::Map:
+        case PropType::FixedArray:
+        case PropType::Pointer:
+            return;
+        }
+    }
+
+    Channel& Driver::openChannel(Connection& connection, UObject* a)
+    {
+        Channel& channel = connection.channels[a];
+        channel.actor = a;
+        channel.cls = a->cls;
+        channel.shadow = new uint8_t[a->cls->size + 16];
+        a->cls->initValue(channel.shadow);
+        a->cls->copyValue(channel.shadow, a->cls->defaultObject->data);
+        for (UProperty* property : a->cls->properties) {
+            if (property->propertyFlags & CPF_Config) {
+                for (int32_t i = 0; i < property->arrayDim; i++) {
+                    property->clear(channel.shadow + property->offset + static_cast<size_t>(i) * property->elementSize());
                 }
             }
         }
+        auto found = netIds.find(a);
+        if (found == netIds.end()) {
+            found = netIds.emplace(a, nextNetId++).first;
+            actorsById[found->second] = a;
+        }
+        channel.id = found->second;
+        channel.relevantTime = time;
+        connection.waiting.erase(a);
+        size_t entries = layout(a->cls).entries.size();
+        channel.lastSequence.assign(entries, -1);
+        channel.dirty.assign(entries, 0);
+        return channel;
     }
 
-    void Driver::replicateClient()
+    void Driver::closeChannel(Connection& connection, UObject* a, bool notify)
     {
-        if (!world || connections.empty() || !connections.front()->actor) {
+        auto found = connection.channels.find(a);
+        if (found == connection.channels.end()) {
             return;
         }
-        Connection& connection = *connections.front();
-        auto it = connection.channels.find(connection.actor);
-        if (it != connection.channels.end()) {
-            replicate(connection, it->second, false);
+        if (notify) {
+            Packet out;
+            out.u8(MessageClose);
+            out.varint(found->second.id);
+            queue(connection, out);
         }
+        found->second.cls->destroyValue(found->second.shadow);
+        delete[] found->second.shadow;
+        connection.channels.erase(found);
     }
 
-    void Driver::receiveOpen(Connection& connection, const uint8_t* data, size_t size)
+    void Driver::replicateActor(Connection& connection, Channel& channel)
     {
-        In in { data, size };
-        uint32_t id = in.u32();
-        bool existing = in.u8() != 0;
-        std::string path = in.str();
-        Vector location { in.f32(), in.f32(), in.f32() };
-        Rotator rotation;
-        rotation.pitch = static_cast<int32_t>(in.u32());
-        rotation.yaw = static_cast<int32_t>(in.u32());
-        rotation.roll = static_cast<int32_t>(in.u32());
-        uint8_t role = in.u8();
-        if (!world) {
-            return;
+        UObject* a = channel.actor;
+        const ClassLayout& classLayout = layout(a->cls);
+        uint8_t savedRemoteRole = actor::RemoteRole(a);
+        bool initial = channel.initial;
+        actor::bNetInitial(a) = initial ? 1 : 0;
+        actor::bNetOwner(a) = owns(connection, a) ? 1 : 0;
+        if (server && savedRemoteRole == ROLE_AutonomousProxy && !actor::bNetOwner(a)) {
+            actor::RemoteRole(a) = ROLE_SimulatedProxy;
         }
-        UObject* actor = nullptr;
-        if (existing) {
-            actor = objects::findObject(path, nullptr);
+        actor::bSimulatedPawn(a) = isPawn(a) && actor::RemoteRole(a) == ROLE_SimulatedProxy ? 1 : 0;
+
+        Packet out;
+        out.u8(MessageActor);
+        out.varint(channel.id);
+        if (initial) {
+            if (persistent(a)) {
+                out.u8(ActorOpen | ActorStatic);
+                writeObject(out, connection, a);
+            } else {
+                out.u8(ActorOpen);
+                writeObject(out, connection, a->cls);
+                out.vector(actor::Location(a));
+                out.rotator(actor::Rotation(a));
+                *reinterpret_cast<Vector*>(channel.shadow + offsets_actor.Location) = actor::Location(a);
+                *reinterpret_cast<Rotator*>(channel.shadow + offsets_actor.Rotation) = actor::Rotation(a);
+            }
         } else {
-            UClass* cls = objects::findClass(path);
-            objects::flushLoads();
-            actor = world->spawn(cls, nullptr, Name(), location, rotation, nullptr, true, nullptr, true);
+            out.u8(0);
         }
-        if (!actor || !isActor(actor)) {
-            return;
-        }
-        actor::Role(actor) = role;
-        actor::RemoteRole(actor) = ROLE_Authority;
-        Channel channel;
-        channel.id = id;
-        channel.actor = actor;
-        channel.initial = false;
-        connection.byId[id] = actor;
-        connection.channels[actor] = std::move(channel);
-    }
 
-    void Driver::receiveUpdate(Connection& connection, const uint8_t* data, size_t size)
-    {
-        In in { data, size };
-        uint32_t id = in.u32();
-        uint16_t count = in.u16();
-        auto found = connection.byId.find(id);
-        UObject* actor = found == connection.byId.end() ? nullptr : found->second;
-        if (!actor || actor->destroyed) {
-            return;
-        }
-        if (isServer && (!connection.actor || topOwner(actor) != connection.actor)) {
-            return;
-        }
-        static const Name nameRole("Role");
-        static const Name nameRemoteRole("RemoteRole");
-        static const Name nameLocation("Location");
-        static const Name namePhysics("Physics");
-        static const Name nameBase("Base");
-        static const Name namebCollideActors("bCollideActors");
-        static const Name nameCollisionRadius("CollisionRadius");
-        static const Name nameCollisionHeight("CollisionHeight");
-        static const Name namebBlockActors("bBlockActors");
-        static const Name namebBlockPlayers("bBlockPlayers");
-        const std::vector<UProperty*>& properties = actor->cls->properties;
-        bool collision = false;
-        for (uint16_t i = 0; i < count; i++) {
-            uint16_t index = in.u16();
-            uint8_t element = in.u8();
-            if (index >= properties.size()) {
-                throw std::runtime_error("bad property index");
+        std::vector<uint8_t> evaluated(classLayout.conditions.size(), 0);
+        std::vector<uint32_t> written;
+        for (uint32_t index = 0; index < classLayout.entries.size(); index++) {
+            const RepEntry& entry = classLayout.entries[index];
+            bool dirty = index < channel.dirty.size() && channel.dirty[index];
+            uint8_t& state = evaluated[entry.condition];
+            if (state == 1) {
+                continue;
             }
-            UProperty* property = properties[index];
-            if (element >= property->arrayDim) {
-                throw std::runtime_error("bad property element");
-            }
-            uint8_t* address = actor->data + property->offset + static_cast<size_t>(element) * property->elementSize();
-            const Name& name = property->name;
-            if (!isServer && name == nameRole) {
-                address = reinterpret_cast<uint8_t*>(&actor::RemoteRole(actor));
-            } else if (!isServer && name == nameRemoteRole) {
-                address = reinterpret_cast<uint8_t*>(&actor::Role(actor));
-            }
-            if (name == nameLocation) {
-                Vector location;
-                readValue(in, connection, property, reinterpret_cast<uint8_t*>(&location));
-                if (!(location == actor::Location(actor))) {
-                    world->farMoveActor(actor, location, false, true);
+            const uint8_t* source = a->data + entry.offset;
+            uint8_t* recent = channel.shadow + entry.offset;
+            bool object = entry.property->type == PropType::Object || entry.property->type == PropType::Class;
+            if (object) {
+                UObject* value = *reinterpret_cast<UObject* const*>(source);
+                if (!mappable(connection, value) || (value && value->destroyed)) {
+                    value = nullptr;
                 }
-            } else if (name == namePhysics) {
-                uint8_t physics = 0;
-                readValue(in, connection, property, &physics);
-                setPhysics(actor, physics, nullptr);
-            } else if (name == nameBase) {
-                UObject* base = nullptr;
-                readValue(in, connection, property, reinterpret_cast<uint8_t*>(&base));
-                setBase(actor, base, true);
+                if (value == *reinterpret_cast<UObject**>(recent) && !dirty) {
+                    continue;
+                }
+            } else if (entry.property->equals(source, recent) && !dirty) {
+                continue;
+            }
+            if (state == 0) {
+                state = evaluate(a, classLayout.conditions[entry.condition]) ? 2 : 1;
+            }
+            if (state == 1) {
+                continue;
+            }
+            out.varint(entry.wireIndex + 1);
+            bool mapped = writeValue(out, connection, entry.property, source);
+            if (mapped) {
+                entry.property->copy(recent, source);
             } else {
-                readValue(in, connection, property, address);
-                collision = collision || name == namebCollideActors || name == nameCollisionRadius || name == nameCollisionHeight || name == namebBlockActors || name == namebBlockPlayers;
+                entry.property->clear(recent);
+            }
+            if (dirty) {
+                channel.dirty[index] = 0;
+            }
+            written.push_back(index);
+        }
+        out.varint(0);
+
+        actor::bNetOwner(a) = 0;
+        actor::bNetInitial(a) = 0;
+        actor::RemoteRole(a) = savedRemoteRole;
+        channel.initial = false;
+        channel.lastUpdate = time;
+        if (initial) {
+            queue(connection, out);
+        } else if (!written.empty()) {
+            uint16_t sequence = 0;
+            if (connection.endpoint.add(out.data, sequence)) {
+                std::vector<Retirement>& retirements = connection.retirements[sequence];
+                for (uint32_t index : written) {
+                    channel.lastSequence[index] = sequence;
+                    retirements.push_back({ channel.id, index });
+                }
+            } else {
+                for (uint32_t index : written) {
+                    channel.dirty[index] = 1;
+                }
             }
         }
-        if (collision) {
-            world->collisionHash.update(actor);
+        if (initial && server && actor::bNetTemporary(a)) {
+            connection.temporaries.insert(a);
+            closeChannel(connection, a, false);
         }
     }
 
-    void Driver::receiveClose(Connection& connection, const uint8_t* data, size_t size)
+    bool Driver::relevant(Connection& connection, UObject* a, UObject* viewer, const Vector& viewLocation, int depth)
     {
-        In in { data, size };
-        uint32_t id = in.u32();
-        bool keep = in.u8() != 0;
-        auto found = connection.byId.find(id);
-        if (found == connection.byId.end()) {
-            return;
+        UObject* pawn = connection.pawn;
+        UObject* top = topOwner(a);
+        if (actor::bAlwaysRelevant(a) || top == viewer || top == pawn || a == viewer || a == pawn || actor::Instigator(a) == viewer) {
+            return true;
         }
-        UObject* actor = found->second;
-        connection.byId.erase(found);
-        connection.channels.erase(actor);
-        if (!keep && world && actor && !actor->destroyed && !actor::bStatic(actor) && !actor::bNoDelete(actor)) {
-            world->destroy(actor, true);
+        if (actor::AmbientSound(a)) {
+            float radius = 25.0f * static_cast<float>(actor::SoundRadius(a));
+            if ((actor::Location(a) - actor::Location(viewer)).sizeSquared() < 0.3f * radius * radius) {
+                return true;
+            }
+        }
+        UObject* owner = actor::Owner(a);
+        if (owner && owner != a && depth < 32 && ((isPawn(owner) && pawn::Weapon(owner) == a) || actor::Base(a) == owner || actor::AttachParent(a) == owner) && !actor::bOnlyOwnerSee(a)) {
+            return relevant(connection, owner, viewer, viewLocation, depth + 1);
+        }
+        if ((actor::bHidden(a) || actor::bOnlyOwnerSee(a)) && !actor::bBlockPlayers(a) && !actor::AmbientSound(a)) {
+            return false;
+        }
+        return world->fastLineCheck(actor::Location(a), viewLocation);
+    }
+
+    void Driver::replicateConnection(Connection& connection)
+    {
+        UObject* pawn = connection.pawn;
+        UObject* viewer = pawn;
+        Vector viewLocation = actor::Location(pawn);
+        static const Name namePlayerCalcView("PlayerCalcView");
+        vm::Call view(pawn, namePlayerCalcView);
+        if (view.valid()) {
+            view.obj(pawn).v(viewLocation).r(pawn::ViewRotation(pawn)).run();
+            UObject* target = *reinterpret_cast<UObject**>(view.parameter(0));
+            if (target && !target->destroyed) {
+                viewer = target;
+            }
+            viewLocation = *reinterpret_cast<Vector*>(view.parameter(1));
+        }
+
+        struct Candidate {
+            UObject* actor = nullptr;
+            float priority = 0;
+        };
+
+        Vector viewDirection = rotationVector(pawn::ViewRotation(pawn));
+        Vector viewPosition = actor::Location(viewer);
+        std::vector<Candidate> candidates;
+        for (UObject* a : world->actors) {
+            if (!a || a->destroyed || actor::RemoteRole(a) == ROLE_None || connection.temporaries.count(a)) {
+                continue;
+            }
+            if (actor::bStatic(a) && !actor::bAlwaysRelevant(a)) {
+                continue;
+            }
+            auto found = connection.channels.find(a);
+            Channel* channel = found == connection.channels.end() ? nullptr : &found->second;
+            float frequency = actor::NetUpdateFrequency(a);
+            if (channel && frequency > 0 && time - channel->lastUpdate < 1.0 / static_cast<double>(frequency)) {
+                continue;
+            }
+            candidates.push_back({ a, netPriority(connection, a, channel, viewPosition, viewDirection, time) });
+        }
+        std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+            return a.priority > b.priority;
+        });
+        for (const Candidate& candidate : candidates) {
+            if (!connection.endpoint.ready()) {
+                break;
+            }
+            UObject* a = candidate.actor;
+            if (a->destroyed) {
+                continue;
+            }
+            auto found = connection.channels.find(a);
+            Channel* channel = found == connection.channels.end() ? nullptr : &found->second;
+            bool visible = false;
+            if (!channel || time - channel->relevantTime > RelevantCheckInterval) {
+                visible = relevant(connection, a, viewer, viewLocation);
+            }
+            if (visible || (channel && time - channel->relevantTime < RelevantTimeout)) {
+                if (!channel) {
+                    channel = &openChannel(connection, a);
+                }
+                if (visible) {
+                    channel->relevantTime = time;
+                }
+                replicateActor(connection, *channel);
+            } else if (channel) {
+                closeChannel(connection, a, true);
+            } else {
+                connection.waiting.erase(a);
+            }
         }
     }
 
-    void Driver::receiveCall(Connection& connection, const uint8_t* data, size_t size)
+    void Driver::possess(UObject* pawn)
     {
-        In in { data, size };
-        uint32_t id = in.u32();
-        Name functionName(in.str());
-        auto found = connection.byId.find(id);
-        UObject* actor = found == connection.byId.end() ? nullptr : found->second;
-        if (!actor || actor->destroyed) {
+        actor::Role(pawn) = ROLE_AutonomousProxy;
+        world->possessLocal(pawn);
+        player::CurrentNetSpeed(world->viewport) = rate;
+        console::resetInput(pawn);
+    }
+
+    void Driver::handleActor(Connection& connection, PacketReader& in)
+    {
+        uint32_t id = in.varint();
+        uint8_t flags = in.u8();
+        if (in.failed) {
             return;
         }
-        if (isServer && (!connection.actor || topOwner(actor) != connection.actor)) {
+        auto known = actorsById.find(id);
+        UObject* a = known == actorsById.end() ? nullptr : known->second;
+        if (server && (!a || !connection.channels.count(a) || (flags & ActorOpen))) {
             return;
         }
-        UFunction* function = vm::findFunction(actor, functionName);
-        if (!function || !(function->functionFlags & FUNC_Net)) {
+        if (!a && !(flags & ActorOpen)) {
+            unresolved = unresolved || !connection.dead.count(id);
             return;
         }
-        vm::Call call(actor, function);
+        if (flags & ActorOpen) {
+            if (flags & ActorStatic) {
+                a = readObject(in, connection);
+                if (!a || !isActor(a) || a->destroyed) {
+                    connection.dead.insert(id);
+                    return;
+                }
+            } else {
+                UClass* cls = cast<UClass>(readObject(in, connection));
+                Vector location = in.vector();
+                Rotator rotation = in.rotator();
+                if (in.failed || !cls || !cls->isChildOf(engineClasses().actor)) {
+                    connection.dead.insert(id);
+                    return;
+                }
+                a = world->spawn(cls, nullptr, Name(), location, rotation, nullptr, true, nullptr, true);
+                if (!a) {
+                    connection.dead.insert(id);
+                    return;
+                }
+            }
+            actorsById[id] = a;
+            netIds[a] = id;
+            if (!connection.channels.count(a)) {
+                Channel& channel = openChannel(connection, a);
+                channel.initial = false;
+                *reinterpret_cast<Vector*>(channel.shadow + offsets_actor.Location) = actor::Location(a);
+            }
+            if (actor::bNetTemporary(a)) {
+                closeChannel(connection, a, false);
+                actorsById.erase(id);
+                netIds.erase(a);
+            }
+        }
+        if (!a || a->destroyed) {
+            return;
+        }
+        const ClassLayout& classLayout = layout(a->cls);
+        auto found = connection.channels.find(a);
+        uint8_t* shadow = found == connection.channels.end() ? nullptr : found->second.shadow;
+        bool owned = owns(connection, a);
+        if (!server) {
+            actor::bNetOwner(a) = owned ? 1 : 0;
+        }
+        ReceiveState saved = preReceive(a);
+        std::vector<uint8_t> scratch;
+        while (true) {
+            uint32_t index = in.varint();
+            if (in.failed || index == 0 || index > classLayout.entries.size()) {
+                break;
+            }
+            const RepEntry& entry = classLayout.entries[index - 1];
+            bool accept = true;
+            if (server) {
+                std::swap(actor::Role(a), actor::RemoteRole(a));
+                accept = owned && evaluate(a, classLayout.conditions[entry.condition]);
+                std::swap(actor::Role(a), actor::RemoteRole(a));
+            }
+            if (!accept) {
+                scratch.assign(entry.property->elementSize() + 16, 0);
+                entry.property->construct(scratch.data());
+                readValue(in, connection, entry.property, scratch.data());
+                entry.property->destroy(scratch.data());
+                continue;
+            }
+            readValue(in, connection, entry.property, a->data + entry.offset);
+            if (shadow) {
+                entry.property->copy(shadow + entry.offset, a->data + entry.offset);
+            }
+        }
+        postReceive(*world, a, saved);
+        if (!server && shadow && isPawn(a) && actor::Role(a) == ROLE_SimulatedProxy && actor::Velocity(a).sizeSquared() <= 0.0001f) {
+            Vector target = *reinterpret_cast<Vector*>(shadow + offsets_actor.Location);
+            if (!(target == actor::Location(a))) {
+                world->farMoveActor(a, target, false, true);
+            }
+        }
+        if ((flags & ActorOpen) && !(flags & ActorStatic)) {
+            vm::event(a, Name("PostNetBeginPlay"));
+        }
+        if (!server && !world->localPlayer && actor::bNetOwner(a) && isPlayerPawn(a)) {
+            possess(a);
+        }
+    }
+
+    void Driver::handleClose(PacketReader& in)
+    {
+        uint32_t id = in.varint();
+        for (auto& [connectionId, connection] : connections) {
+            connection.dead.erase(id);
+        }
+        auto known = actorsById.find(id);
+        if (in.failed || known == actorsById.end()) {
+            return;
+        }
+        UObject* a = known->second;
+        for (auto& [connectionId, connection] : connections) {
+            closeChannel(connection, a, false);
+        }
+        actorsById.erase(known);
+        netIds.erase(a);
+        if (!persistent(a) && !a->destroyed) {
+            receiving = true;
+            world->destroy(a);
+            receiving = false;
+        }
+    }
+
+    bool Driver::canDestroy(UObject* a) const
+    {
+        return server || receiving || actor::Role(a) == ROLE_Authority || actor::bNetTemporary(a);
+    }
+
+    void Driver::actorDestroyed(UObject* a)
+    {
+        for (auto& [id, connection] : connections) {
+            closeChannel(connection, a, server);
+            connection.temporaries.erase(a);
+            connection.waiting.erase(a);
+            if (connection.pawn == a) {
+                connection.pawn = nullptr;
+            }
+        }
+        auto found = netIds.find(a);
+        if (found != netIds.end()) {
+            actorsById.erase(found->second);
+            netIds.erase(found);
+        }
+    }
+
+    bool Driver::remoteCall(UObject* context, UFunction* function, uint8_t* locals)
+    {
+        if (!world || !isActor(context) || (function->functionFlags & FUNC_Static) || actor::bDeleteMe(context)) {
+            return false;
+        }
+        uint8_t role = actor::Role(context);
+        bool absorb = role <= ROLE_SimulatedProxy && !(function->functionFlags & FUNC_Simulated);
+        if (!(function->functionFlags & FUNC_Net)) {
+            return absorb;
+        }
+        Connection* target = nullptr;
+        if (role == ROLE_Authority) {
+            if (!server) {
+                return absorb;
+            }
+            target = connectionOf(topOwner(context));
+            if (!target) {
+                return absorb;
+            }
+        }
+        UFunction* root = rootFunction(function);
+        RepCondition condition;
+        condition.owner = cast<UClass>(root->outer);
+        condition.offset = root->replicationOffset;
+        if (!condition.owner || !evaluate(context, condition)) {
+            return absorb;
+        }
+        if (!server) {
+            if (connections.empty()) {
+                return true;
+            }
+            target = &connections.begin()->second;
+        }
+        auto found = target->channels.find(context);
+        if (found == target->channels.end()) {
+            if (!server) {
+                return true;
+            }
+            replicateActor(*target, openChannel(*target, context));
+            found = target->channels.find(context);
+            if (found == target->channels.end()) {
+                return true;
+            }
+        }
+        const ClassLayout& classLayout = layout(context->cls);
+        auto slot = std::find(classLayout.functions.begin(), classLayout.functions.end(), function->name);
+        if (slot == classLayout.functions.end()) {
+            return true;
+        }
+        Packet out;
+        out.u8(MessageCall);
+        out.varint(found->second.id);
+        out.varint(static_cast<uint32_t>(slot - classLayout.functions.begin()));
+        for (UProperty* param : function->params) {
+            writeValue(out, *target, param, locals + param->offset);
+        }
+        if (root->functionFlags & FUNC_NetReliable) {
+            queue(*target, out);
+        } else if (target->endpoint.ready()) {
+            uint16_t sequence = 0;
+            target->endpoint.add(out.data, sequence);
+        }
+        return true;
+    }
+
+    void Driver::handleCall(Connection& connection, PacketReader& in)
+    {
+        uint32_t id = in.varint();
+        uint32_t slot = in.varint();
+        auto known = actorsById.find(id);
+        if (!in.failed && known == actorsById.end() && !connection.dead.count(id)) {
+            unresolved = true;
+        }
+        if (in.failed || known == actorsById.end() || known->second->destroyed) {
+            return;
+        }
+        UObject* a = known->second;
+        const ClassLayout& classLayout = layout(a->cls);
+        if (slot >= classLayout.functions.size()) {
+            return;
+        }
+        UFunction* function = vm::findFunction(a, classLayout.functions[slot]);
+        if (!function) {
+            return;
+        }
+        if (server) {
+            if (!owns(connection, a) || !connection.channels.count(a)) {
+                return;
+            }
+            UFunction* root = rootFunction(function);
+            RepCondition condition;
+            condition.owner = cast<UClass>(root->outer);
+            condition.offset = root->replicationOffset;
+            std::swap(actor::Role(a), actor::RemoteRole(a));
+            bool wanted = condition.owner && evaluate(a, condition);
+            std::swap(actor::Role(a), actor::RemoteRole(a));
+            if (!wanted) {
+                return;
+            }
+        }
+        vm::Call call(a, function);
         if (!call.valid()) {
             return;
         }
         for (size_t i = 0; i < function->params.size(); i++) {
-            UProperty* parameter = function->params[i];
-            for (int32_t element = 0; element < parameter->arrayDim; element++) {
-                readValue(in, connection, parameter, call.parameter(i) + static_cast<size_t>(element) * parameter->elementSize());
-            }
+            readValue(in, connection, function->params[i], call.parameter(i));
         }
-        call.run();
-    }
-
-    void Driver::receivePossess(Connection& connection, const uint8_t* data, size_t size)
-    {
-        In in { data, size };
-        auto found = connection.byId.find(in.u32());
-        if (found == connection.byId.end() || !world) {
+        if (in.failed) {
             return;
         }
-        connection.actor = found->second;
-        world->possessLocal(connection.actor);
-        setNetSpeed(world->viewport);
-    }
-
-    bool Driver::remoteCall(UObject* object, UFunction* function, uint8_t* parameters)
-    {
-        if (!world || !isActor(object) || object->destroyed) {
-            return false;
-        }
-        uint32_t flags = function->functionFlags;
-        if (flags & FUNC_Static) {
-            return false;
-        }
-        bool absorb = actor::Role(object) <= ROLE_SimulatedProxy && !(flags & (FUNC_Simulated | FUNC_Native));
-        if (!(flags & FUNC_Net)) {
-            return absorb;
-        }
-        Connection* connection = nullptr;
-        if (isServer) {
-            UObject* top = topOwner(object);
-            connection = top && isPlayerPawn(top) ? connectionOf(top) : nullptr;
-        } else if (!connections.empty()) {
-            connection = connections.front().get();
-        }
-        if (!connection) {
-            return absorb;
-        }
-        UFunction* root = function;
-        while (UFunction* super = cast<UFunction>(root->superField)) {
-            root = super;
-        }
-        if (!condition(object, root, root->replicationOffset)) {
-            return absorb;
-        }
-        auto it = connection->channels.find(object);
-        if (it == connection->channels.end()) {
-            return true;
-        }
-        Out body;
-        body.u32(it->second.id);
-        body.str(root->name.str());
-        for (size_t i = 0; i < root->params.size() && i < function->params.size(); i++) {
-            UProperty* parameter = function->params[i];
-            for (int32_t element = 0; element < parameter->arrayDim; element++) {
-                bool resolved = true;
-                writeValue(body, *connection, parameter, parameters + parameter->offset + static_cast<size_t>(element) * parameter->elementSize(), resolved);
-            }
-        }
-        message(*connection, MessageCall, body);
-        return true;
+        call.run();
     }
 }

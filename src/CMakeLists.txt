@@ -44,11 +44,19 @@ endif()
 file(GLOB RUNE_RENDER_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/render/*.cc)
 add_library(rune-render STATIC ${RUNE_RENDER_SOURCES})
 target_include_directories(rune-render PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(rune-render PUBLIC rune-engine glad)
+target_link_libraries(rune-render PUBLIC rune-engine glad stb_image)
 
 file(GLOB RUNE_GAME_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/game/*.cc)
 add_executable(rune ${RUNE_GAME_SOURCES})
 target_link_libraries(rune PRIVATE rune-render SDL2::SDL2-static SDL2::SDL2main)
+if(RUNE_NETWORKING)
+  file(GLOB RUNE_NET_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/net/*.cc)
+  add_library(rune-net STATIC ${RUNE_NET_SOURCES})
+  target_include_directories(rune-net PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(rune-net PUBLIC rune-engine PRIVATE GameNetworkingSockets::static)
+  target_link_libraries(rune PRIVATE rune-net)
+  target_compile_definitions(rune PRIVATE RUNE_NETWORKING)
+endif()
 if(EMSCRIPTEN)
   set(RUNE_WEB_EXCLUDE *.dll *.exe IpDrv.* IpServer.* D3DDrv.int Galaxy.int GlideDrv.int MeTaLDrv.int
     OpenGlDrv.int OpenGlDrv.ini SGLDrv.int SoftDrv.int WinDrv.int Window.int Setup.int Startup.int)
@@ -79,6 +87,9 @@ else()
 endif()
 
 set(RUNE_TARGETS rune-engine rune-render rune)
+if(RUNE_NETWORKING)
+  list(APPEND RUNE_TARGETS rune-net)
+endif()
 
 file(GLOB RUNE_COMPILER_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/compiler/*.cc)
 add_library(rune-compiler STATIC ${RUNE_COMPILER_SOURCES})
@@ -95,68 +106,11 @@ if(NOT EMSCRIPTEN)
   list(APPEND RUNE_TARGETS ucc)
 endif()
 
-set(RUNE_DEMO_DATA "")
-if(EXISTS ${RUNE_GAME_DATA}/System/Manifest.ini)
-  file(STRINGS ${RUNE_GAME_DATA}/System/Manifest.ini RUNE_DEMO_DATA REGEX "^MasterProduct=Rune Demo")
-endif()
-if(NOT RUNE_DEMO_DATA)
-  file(GLOB RUNE_EXTRA_CLASSES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/script/RuneExtra/Classes/*.uc)
-  set(RUNE_EXTRA_PACKAGE ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/System/RuneExtra.u)
-  set(RUNE_EXTRA_BUNDLE_SCRIPT ${CMAKE_SOURCE_DIR}/cmake/RuneExtraBundle.cmake)
-  if(EXISTS ${RUNE_GAME_DATA}/System/RMenu.u)
-    if(CMAKE_CROSSCOMPILING)
-      include(ExternalProject)
-      set(RUNE_PACKAGE_UCC ${CMAKE_BINARY_DIR}/host-ucc/bin/ucc)
-      ExternalProject_Add(host-ucc
-        SOURCE_DIR ${CMAKE_SOURCE_DIR}
-        BINARY_DIR ${CMAKE_BINARY_DIR}/host-ucc
-        CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cc -DCMAKE_CXX_COMPILER=c++ -DSKIP_UT=ON -DSKIP_QA=ON -DRUNE_GAME_DATA=${RUNE_GAME_DATA}
-        BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target ucc
-        INSTALL_COMMAND ""
-        BUILD_ALWAYS ON
-        BUILD_BYPRODUCTS ${RUNE_PACKAGE_UCC}
-      )
-      set(RUNE_PACKAGE_UCC_TARGET host-ucc)
-    else()
-      set(RUNE_PACKAGE_UCC $<TARGET_FILE:ucc>)
-      set(RUNE_PACKAGE_UCC_TARGET ucc)
-    endif()
-    add_custom_command(
-      OUTPUT ${RUNE_EXTRA_PACKAGE}
-      COMMAND ${CMAKE_COMMAND} -E env XDG_DATA_HOME=${CMAKE_CURRENT_BINARY_DIR}/ucc-home ${RUNE_PACKAGE_UCC} makepackage RuneExtra ${CMAKE_CURRENT_SOURCE_DIR}/script/RuneExtra/Classes ${RUNE_EXTRA_PACKAGE}
-      DEPENDS ${RUNE_PACKAGE_UCC_TARGET} ${RUNE_EXTRA_CLASSES}
-      COMMENT "Building RuneExtra.u"
-    )
-    add_custom_target(update-rune-extra
-      COMMAND ${CMAKE_COMMAND} -DRUNE_EXTRA_BUILT_PACKAGE=${RUNE_EXTRA_PACKAGE} -P ${RUNE_EXTRA_BUNDLE_SCRIPT}
-      DEPENDS rune-extra
-      COMMENT "Updating bundled RuneExtra.u and source fingerprint"
-    )
-  else()
-    include(${RUNE_EXTRA_BUNDLE_SCRIPT})
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-      ${RUNE_EXTRA_CLASSES} ${RUNE_EXTRA_MANIFEST} ${RUNE_EXTRA_BUNDLE})
-    add_custom_command(
-      OUTPUT ${RUNE_EXTRA_PACKAGE}
-      COMMAND ${CMAKE_COMMAND} -P ${RUNE_EXTRA_BUNDLE_SCRIPT}
-      COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/System
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${RUNE_EXTRA_BUNDLE} ${RUNE_EXTRA_PACKAGE}
-      DEPENDS ${RUNE_EXTRA_BUNDLE} ${RUNE_EXTRA_MANIFEST} ${RUNE_EXTRA_CLASSES} ${RUNE_EXTRA_BUNDLE_SCRIPT}
-      COMMENT "Copying bundled RuneExtra.u (no game data required)"
-    )
-  endif()
-  add_custom_target(rune-extra ALL DEPENDS ${RUNE_EXTRA_PACKAGE})
-  add_dependencies(rune rune-extra)
-  if(EMSCRIPTEN)
-    target_link_options(rune PRIVATE "SHELL:--preload-file ${RUNE_EXTRA_PACKAGE}@/System/RuneExtra.u")
-    set_property(TARGET rune APPEND PROPERTY LINK_DEPENDS ${RUNE_EXTRA_PACKAGE})
-  endif()
-endif()
-
 file(GLOB RUNE_EDITOR_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/editor/*.cc)
 if(RUNE_EDITOR_SOURCES)
   add_executable(runeed ${RUNE_EDITOR_SOURCES})
-  target_link_libraries(runeed PRIVATE rune-render imgui SDL2::SDL2-static SDL2::SDL2main)
+  target_link_libraries(runeed PRIVATE rune-render rune-compiler imgui imguizmo SDL2::SDL2-static SDL2::SDL2main)
+  target_include_directories(runeed SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/vendor/icons)
   target_compile_definitions(runeed PRIVATE RUNE_GAME_DATA="${RUNE_GAME_DATA}")
   target_link_options(runeed PRIVATE -static-libstdc++ -static-libgcc)
   list(APPEND RUNE_TARGETS runeed)

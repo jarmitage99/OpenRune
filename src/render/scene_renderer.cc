@@ -6,6 +6,7 @@
 #include "engine/particles.h"
 #include "engine/props_engine.h"
 #include "engine/world.h"
+#include "render/gl_device.h"
 #include "render/lighting.h"
 #include "render/procedural.h"
 
@@ -20,6 +21,7 @@
 namespace rune {
     namespace {
         constexpr float sceneNearPlane = 4.0f;
+        constexpr float sceneFarPlane = 65536.0f;
         constexpr float overlayNearPlane = 1.0f;
         const Name nameActor("Actor");
         const Name nameDecal("Decal");
@@ -374,6 +376,11 @@ namespace rune {
         viewportTime = seconds;
     }
 
+    void SceneRenderer::setRenderMode(RenderMode mode)
+    {
+        renderMode = mode;
+    }
+
     void SceneRenderer::flushLevel()
     {
         if (levelData.vao) {
@@ -384,6 +391,11 @@ namespace rune {
         }
         if (levelData.mirrorVao) {
             device->deleteStatic(levelData.mirrorVao);
+        }
+        for (size_t i = 0; i < 2; i++) {
+            if (levelData.flatVaos[i]) {
+                device->deleteStatic(levelData.flatVaos[i]);
+            }
         }
         levelData = LevelData {};
         touchedBatches.clear();
@@ -402,6 +414,39 @@ namespace rune {
             }
         }
         occlusion.clear();
+    }
+
+    size_t SceneRenderer::actorCacheEntries() const
+    {
+        return meshDrawCaches.size() + poseCaches.size() + brushDrawCaches.size() + actorLightCache.size() + occlusion.size();
+    }
+
+    void SceneRenderer::pruneDestroyed()
+    {
+        auto gone = [](const UObject* object) {
+            return object && object->destroyed;
+        };
+        std::erase_if(meshDrawCaches, [&](const auto& entry) {
+            return gone(std::get<0>(entry.first)) || gone(std::get<2>(entry.first));
+        });
+        std::erase_if(poseCaches, [&](const auto& entry) {
+            return gone(entry.first.first);
+        });
+        std::erase_if(brushDrawCaches, [&](const auto& entry) {
+            return gone(entry.first);
+        });
+        std::erase_if(actorLightCache, [&](const auto& entry) {
+            return gone(entry.first);
+        });
+        std::erase_if(occlusion, [&](const auto& entry) {
+            if (!gone(entry.first)) {
+                return false;
+            }
+            if (entry.second.query) {
+                device->deleteQuery(entry.second.query);
+            }
+            return true;
+        });
     }
 
     Canvas2D& SceneRenderer::canvas()
@@ -425,6 +470,7 @@ namespace rune {
         frameHeight = std::max(height, 1);
         viewAspect = static_cast<float>(frameWidth) / static_cast<float>(frameHeight);
         device->beginTextureFrame(currentTime);
+        pruneDestroyed();
         offscreen = device->drawingToWindow() && std::abs(gammaExponent - 1.0f) >= 0.0001f;
         if (offscreen) {
             device->bindGammaTarget(frameWidth, frameHeight);
@@ -460,7 +506,7 @@ namespace rune {
 
     void SceneRenderer::setOptions(const RenderOptions& newOptions)
     {
-        device->setTextureFiltering(newOptions.anisotropy, newOptions.trilinear);
+        device->setTextureOptions(newOptions.anisotropy, newOptions.trilinear, newOptions.textureRate, newOptions.highDetailTextures);
         if (newOptions.smoothLightmaps != options.smoothLightmaps || newOptions.detailDistance != options.detailDistance || newOptions.fogDistance != options.fogDistance) {
             device->setQuality(newOptions.smoothLightmaps, newOptions.detailDistance, newOptions.fogDistance > 0 ? 1.0f / newOptions.fogDistance : 0.0f);
         }
@@ -497,7 +543,7 @@ namespace rune {
         float aspect = viewAspect;
         view.tanHalfWidth = std::tan(fov * Pi / 360.0f);
         view.tanHalfHeight = view.tanHalfWidth / aspect;
-        view.viewProj = mat4Multiply(projectionMatrix(fov, aspect, nearPlane, 65536.0f), viewMatrix(location, axes));
+        view.viewProj = mat4Multiply(projectionMatrix(fov, aspect, nearPlane, sceneFarPlane), viewMatrix(location, axes));
         return view;
     }
 
@@ -653,21 +699,26 @@ namespace rune {
             float forward = delta.dot(axes.xAxis);
             return ScreenPoint { halfWidth + delta.dot(axes.yAxis) / forward * scaleX, halfHeight - delta.dot(axes.zAxis) / forward * scaleY };
         };
-        auto boxVisible = [&](const BoundingBox& box) {
+        auto boxVisible = [&](const BoundingBox& box, uint32_t& mask) {
             Vector corners[8];
             for (int32_t c = 0; c < 8; c++) {
                 corners[c] = { (c & 1) ? box.max.x : box.min.x, (c & 2) ? box.max.y : box.min.y, (c & 4) ? box.max.z : box.min.z };
             }
             for (int32_t p = 0; p < planeCount; p++) {
-                bool outside = true;
+                if (!(mask & (1u << p))) {
+                    continue;
+                }
+                int32_t inside = 0;
                 for (const Vector& corner : corners) {
                     if (distance(planes[static_cast<size_t>(p)], corner) >= 0) {
-                        outside = false;
-                        break;
+                        inside++;
                     }
                 }
-                if (outside) {
+                if (inside == 0) {
                     return false;
+                }
+                if (inside == 8) {
+                    mask &= ~(1u << p);
                 }
             }
             float left = std::numeric_limits<float>::max();
@@ -698,7 +749,7 @@ namespace rune {
         ScreenPoint screen[64];
         std::vector<ScreenPoint> pendingPoints;
         std::vector<int32_t> pendingCounts;
-        auto processPolygon = [&](int32_t index) {
+        auto processPolygon = [&](int32_t index, uint32_t mask) {
             const BspNode& node = nodes[static_cast<size_t>(index)];
             if (node.numVertices < 3 || node.surf < 0 || static_cast<size_t>(node.surf) >= levelData.surfFlags.size()) {
                 return;
@@ -726,6 +777,9 @@ namespace rune {
                 input[i] = model->points[static_cast<size_t>(model->verts[static_cast<size_t>(node.vertPool + i)].vertex)];
             }
             for (int32_t p = 0; p < planeCount && count >= 3; p++) {
+                if (!(mask & (1u << p))) {
+                    continue;
+                }
                 const Plane& plane = planes[static_cast<size_t>(p)];
                 int32_t produced = 0;
                 for (int32_t i = 0; i < count; i++) {
@@ -782,23 +836,23 @@ namespace rune {
             }
             sequence++;
         };
-        std::vector<std::pair<int32_t, int32_t>> stack;
-        stack.emplace_back(0, 0);
+        std::vector<std::tuple<int32_t, int32_t, uint32_t>> stack;
+        stack.emplace_back(0, 0, (1u << planeCount) - 1u);
         while (!stack.empty() && !spans.full()) {
-            auto [index, stage] = stack.back();
+            auto [index, stage, mask] = stack.back();
             stack.pop_back();
             const BspNode& node = nodes[static_cast<size_t>(index)];
             bool front = node.plane.x * eye.x + node.plane.y * eye.y + node.plane.z * eye.z - node.plane.w > 0;
             if (stage == 0) {
                 bool zoneHidden = view.zoneMask != ~0ull && node.zoneMask && !(node.zoneMask & view.zoneMask);
-                if (zoneHidden || (node.renderBound >= 0 && static_cast<size_t>(node.renderBound) < model->nodeBounds.size() && model->nodeBounds[static_cast<size_t>(node.renderBound)].valid && !boxVisible(model->nodeBounds[static_cast<size_t>(node.renderBound)]))) {
+                if (zoneHidden || (node.renderBound >= 0 && static_cast<size_t>(node.renderBound) < model->nodeBounds.size() && model->nodeBounds[static_cast<size_t>(node.renderBound)].valid && !boxVisible(model->nodeBounds[static_cast<size_t>(node.renderBound)], mask))) {
                     visibility->culled.emplace_back(index, sequence++);
                     continue;
                 }
-                stack.emplace_back(index, 1);
+                stack.emplace_back(index, 1, mask);
                 int32_t nearChild = front ? node.front : node.back;
                 if (nearChild > 0) {
-                    stack.emplace_back(nearChild, 0);
+                    stack.emplace_back(nearChild, 0, mask);
                 } else {
                     visitLeaf(node.leaf[front ? 1 : 0]);
                 }
@@ -807,7 +861,7 @@ namespace rune {
             pendingPoints.clear();
             pendingCounts.clear();
             for (int32_t plane = index; plane >= 0 && static_cast<size_t>(plane) < nodes.size();) {
-                processPolygon(plane);
+                processPolygon(plane, mask);
                 int32_t next = nodes[static_cast<size_t>(plane)].iPlane;
                 if (next == plane) {
                     break;
@@ -821,7 +875,7 @@ namespace rune {
             }
             int32_t farChild = front ? node.back : node.front;
             if (farChild > 0) {
-                stack.emplace_back(farChild, 0);
+                stack.emplace_back(farChild, 0, mask);
             } else {
                 visitLeaf(node.leaf[front ? 0 : 1]);
             }
@@ -1227,6 +1281,32 @@ namespace rune {
         if (!all.empty()) {
             levelData.vao = device->createStatic(all);
         }
+        levelData.vertices = all;
+        for (const BspNode& node : model->nodes) {
+            if (node.numVertices < 3 || node.surf < 0 || static_cast<size_t>(node.surf) >= model->surfs.size()) {
+                continue;
+            }
+            std::vector<GLVertex> polygon;
+            for (uint8_t i = 0; i < node.numVertices; i++) {
+                const Vector& point = model->points.at(static_cast<size_t>(model->verts.at(static_cast<size_t>(node.vertPool) + i).vertex));
+                GLVertex vertex;
+                vertex.x = point.x;
+                vertex.y = point.y;
+                vertex.z = point.z;
+                polygon.push_back(vertex);
+            }
+            for (size_t i = 0; i < polygon.size(); i++) {
+                levelData.wireVertices.push_back(polygon[i]);
+                levelData.wireVertices.push_back(polygon[(i + 1) % polygon.size()]);
+            }
+            if (model->surfs[static_cast<size_t>(node.surf)].polyFlags & PF_Portal) {
+                for (size_t i = 1; i + 1 < polygon.size(); i++) {
+                    levelData.portalVertices.push_back(polygon[0]);
+                    levelData.portalVertices.push_back(polygon[i]);
+                    levelData.portalVertices.push_back(polygon[i + 1]);
+                }
+            }
+        }
         if (!detailVertices.empty()) {
             levelData.detailVao = device->createStatic(detailVertices);
         }
@@ -1314,6 +1394,9 @@ namespace rune {
     void SceneRenderer::applyBlend(uint32_t polyFlags, int32_t extraFlags)
     {
         int32_t flags = SHADER_Textured | extraFlags;
+        if (renderMode == RenderMode::Unlit) {
+            flags = (flags | SHADER_Surface) & ~(SHADER_Lightmap | SHADER_Dynamic);
+        }
         if (polyFlags & PF_Translucent) {
             device->setBlend(BlendMode::Translucent);
         } else if (polyFlags & PF_Modulated) {
@@ -1374,12 +1457,6 @@ namespace rune {
             std::stable_sort(surfaces.begin(), surfaces.end(), [](const TranslucentSurface& a, const TranslucentSurface& b) {
                 return a.order < b.order;
             });
-            for (const TranslucentSurface& surface : surfaces) {
-                drawBatch(*surface.batch, view, &surface.first, &surface.count, 1, surface.node, uploadedLights);
-            }
-            device->setPan(0, 0);
-            device->setScale(1, 1);
-            device->setBlend(BlendMode::Opaque);
             return;
         }
         auto collectRanges = [&](int32_t index) {
@@ -1435,10 +1512,12 @@ namespace rune {
     {
         bool backdropMask = (batch.polyFlags & PF_FakeBackdrop) && levelData.hasBackdrop;
         UTexture* texture = device->animated(batch.texture);
+        bool flat = renderMode == RenderMode::ZonePortal || renderMode == RenderMode::BspCuts;
+        uint32_t geometry = flat ? flatVao() : levelData.vao;
         const GLTextureInfo* info = device->texture(texture);
-        uint32_t textureId = info ? info->id : device->whiteTexture();
+        uint32_t textureId = info && !flat && renderMode != RenderMode::LightingOnly ? info->id : device->whiteTexture();
         int32_t extra = SHADER_Surface;
-        bool batchUnlit = (batch.polyFlags & (PF_Unlit | PF_Modulated)) != 0;
+        bool batchUnlit = flat || (batch.polyFlags & (PF_Unlit | PF_Modulated)) != 0;
         uint32_t lightMask = batchUnlit ? 0u : litMask(batch.boundsMin, batch.boundsMax, (batch.polyFlags & PF_SpecialLit) != 0);
         if (lightMask) {
             extra |= SHADER_Dynamic;
@@ -1453,11 +1532,12 @@ namespace rune {
                 uploadedLights = lightMask;
             }
         }
-        if (batch.lightmapPage >= 0) {
+        if (batch.lightmapPage >= 0 && !flat) {
             extra |= SHADER_Lightmap;
             device->bindLightmap(lightmaps.texture(batch.lightmapPage));
         }
-        applyBlend(batch.polyFlags, extra);
+        device->setOcclusionSource(batchUnlit ? OcclusionSource::None : OcclusionSource::World);
+        applyBlend(flat ? batch.polyFlags & PF_TwoSided : batch.polyFlags, extra);
         float panU = 0;
         float panV = 0;
         float levelTime = static_cast<float>(time);
@@ -1478,7 +1558,7 @@ namespace rune {
             device->setBlend(BlendMode::Opaque);
             device->setFlags(0);
             device->setColorWrite(false);
-            device->drawStaticRanges(levelData.vao, firsts, counts, ranges);
+            device->drawStaticRanges(geometry, firsts, counts, ranges);
             device->setColorWrite(true);
             return;
         }
@@ -1486,20 +1566,22 @@ namespace rune {
         if (sheet) {
             device->setPolygonOffset(true, -2.0f, -2.0f);
         }
-        if ((batch.polyFlags & PF_Translucent) && batch.lightmapPage >= 0 && !device->lightsTranslucencyInOnePass()) {
+        if ((batch.polyFlags & PF_Translucent) && batch.lightmapPage >= 0 && renderMode != RenderMode::Unlit && !device->lightsTranslucencyInOnePass()) {
             applyBlend(batch.polyFlags, 0);
-            device->drawStaticRanges(levelData.vao, firsts, counts, ranges);
+            device->drawStaticRanges(geometry, firsts, counts, ranges);
             device->setBlend(BlendMode::Modulated);
             device->setFlags(extra);
             device->setTint(0.5f, 0.5f, 0.5f, 1);
-            device->drawStaticRanges(levelData.vao, firsts, counts, ranges);
+            device->drawStaticRanges(geometry, firsts, counts, ranges);
             device->setTint(1, 1, 1, 1);
         } else {
-            device->drawStaticRanges(levelData.vao, firsts, counts, ranges);
+            device->drawStaticRanges(geometry, firsts, counts, ranges);
         }
         device->setScale(1, 1);
-        drawFog(batch, view, onlyNode);
-        drawDetail(batch, view, onlyNode);
+        if (renderMode == RenderMode::Textured) {
+            drawFog(batch, view, onlyNode);
+            drawDetail(batch, view, onlyNode);
+        }
         if (sheet) {
             device->setPolygonOffset(false, 0.0f, 0.0f);
         }
@@ -1514,10 +1596,16 @@ namespace rune {
     {
         device->useShader();
         applyClip(view);
+        drawMoverMirrorDepth(view);
         drawLevelGeometry(view, false);
         drawActors(actors, view, viewActor, occlude);
-        flushTranslucent(view);
+        if (view.recursion == 0) {
+            device->applyOcclusion(sceneNearPlane, sceneFarPlane, view.tanHalfWidth, view.tanHalfHeight);
+        }
         drawLevelGeometry(view, true);
+        softDepth = view.recursion == 0 && device->captureSceneDepth(sceneNearPlane, sceneFarPlane);
+        flushTranslucent(view);
+        softDepth = false;
         if (view.clipCount) {
             View plain;
             applyClip(plain);
@@ -1545,12 +1633,13 @@ namespace rune {
         sky.mirrored = frame.mirrored;
         sky.recursion = frame.recursion + 1;
         occludeView(sky, &frame.visibility->backdropSpans);
+        device->useShader();
         View plain;
         applyClip(plain);
         drawLevelGeometry(sky, false);
         drawActors(actors, sky, viewActor, false);
-        flushTranslucent(sky);
         drawLevelGeometry(sky, true);
+        flushTranslucent(sky);
     }
 
     void SceneRenderer::markMirror(const View& view, const MirrorSurface& mirror)
@@ -1568,7 +1657,11 @@ namespace rune {
         device->setDepthRange(1.0f, 1.0f);
         device->setCulling(false);
         device->setColorWrite(false);
-        device->drawStatic(levelData.mirrorVao, mirror.first, mirror.count);
+        if (mirror.vertices.empty()) {
+            device->drawStatic(levelData.mirrorVao, mirror.first, mirror.count);
+        } else {
+            device->draw(mirror.vertices, Primitive::Triangles);
+        }
         device->setColorWrite(true);
         device->setDepthRange(0.0f, 1.0f);
         device->setDepthFunc(DepthFunc::LessEqual);
@@ -1576,13 +1669,17 @@ namespace rune {
 
     void SceneRenderer::drawMirrors(const View& view, const std::vector<UObject*>& actors)
     {
-        if (view.recursion >= MaxFrameRecursion - 1 || !levelData.mirrorVao) {
+        if (view.recursion >= MaxFrameRecursion - 1) {
             return;
         }
-        for (size_t mirrorIndex = 0; mirrorIndex < levelData.mirrors.size(); mirrorIndex++) {
-            const MirrorSurface& mirror = levelData.mirrors[mirrorIndex];
-            const std::vector<ScreenSpan>& open = view.visibility->mirrorSpans[mirrorIndex];
-            if (open.empty() || !(view.zoneMask & (1ull << (mirror.zone & 63)))) {
+        for (size_t mirrorIndex = 0; mirrorIndex < levelData.mirrors.size() + moverMirrors.size(); mirrorIndex++) {
+            bool moving = mirrorIndex >= levelData.mirrors.size();
+            const MirrorSurface& mirror = moving ? moverMirrors[mirrorIndex - levelData.mirrors.size()] : levelData.mirrors[mirrorIndex];
+            const std::vector<ScreenSpan>* open = moving ? nullptr : &view.visibility->mirrorSpans[mirrorIndex];
+            if (moving ? !inFrustum(view, mirror.center, mirror.radius) : open->empty()) {
+                continue;
+            }
+            if (!(view.zoneMask & (1ull << (mirror.zone & 63)))) {
                 continue;
             }
             float side = mirror.normal.dot(view.location) - mirror.distance;
@@ -1644,7 +1741,7 @@ namespace rune {
             child.cullPlanes = pyramid(mirror.hull);
             child.cullPlanes.push_back(child.clipPlanes[0]);
             child.portal = mirror.hull;
-            occludeView(child, &open);
+            occludeView(child, open);
             drawMirrors(child, actors);
             if (levelData.hasBackdrop) {
                 markMirror(view, mirror);
@@ -1656,6 +1753,86 @@ namespace rune {
             }
             drawFrameContent(child, actors, nullptr, false);
         }
+    }
+
+    void SceneRenderer::collectMoverMirrors(const std::vector<UObject*>& actors)
+    {
+        moverMirrors.clear();
+        for (UObject* actor : actors) {
+            if (!actor || actor->destroyed) {
+                continue;
+            }
+            objects::ensureLoaded(actor);
+            if (!actor->data || !actor->isA(nameMover) || actor::DrawType(actor) != DT_Brush || actor::bHidden(actor)) {
+                continue;
+            }
+            UModel* brush = cast<UModel>(actor::Brush(actor));
+            if (!brush) {
+                continue;
+            }
+            objects::ensureLoaded(brush);
+            if (!brush->polys) {
+                continue;
+            }
+            objects::ensureLoaded(brush->polys);
+            LightmapTransform transform;
+            transform.identity = false;
+            transform.location = actor::Location(actor);
+            transform.rotation = rotationAxes(actor::Rotation(actor));
+            transform.scale = scaleOf(brush::MainScale(actor));
+            transform.prePivot = actor::PrePivot(actor);
+            for (const Poly& poly : brush->polys->polys) {
+                uint32_t flags = poly.polyFlags | textureFlags(asTexture(poly.texture));
+                if (!(flags & PF_Mirrored) || (flags & (PF_Invisible | PF_Portal)) || poly.vertices.size() < 3) {
+                    continue;
+                }
+                MirrorSurface mirror;
+                mirror.normal = transform.direction(poly.normal).normal();
+                mirror.polyFlags = flags;
+                for (const Vector& point : poly.vertices) {
+                    mirror.hull.push_back(transform.point(point));
+                    mirror.center += mirror.hull.back();
+                }
+                mirror.center = mirror.center / static_cast<float>(mirror.hull.size());
+                mirror.distance = mirror.normal.dot(mirror.hull[0]);
+                for (const Vector& point : mirror.hull) {
+                    mirror.radius = std::max(mirror.radius, (point - mirror.center).size());
+                }
+                mirror.zone = pointZone(mirror.center + mirror.normal * 2.0f);
+                for (size_t i = 1; i + 1 < mirror.hull.size(); i++) {
+                    for (const Vector& point : { mirror.hull[0], mirror.hull[i], mirror.hull[i + 1] }) {
+                        GLVertex vertex;
+                        vertex.x = point.x;
+                        vertex.y = point.y;
+                        vertex.z = point.z;
+                        mirror.vertices.push_back(vertex);
+                    }
+                }
+                moverMirrors.push_back(std::move(mirror));
+            }
+        }
+    }
+
+    void SceneRenderer::drawMoverMirrorDepth(const View& view)
+    {
+        if (moverMirrors.empty() || view.recursion >= MaxFrameRecursion - 1) {
+            return;
+        }
+        device->setViewProj(view.viewProj);
+        device->setBlend(BlendMode::Opaque);
+        device->setFlags(0);
+        device->setDepthTest(true);
+        device->setDepthFunc(DepthFunc::LessEqual);
+        device->setFrontFace(!view.mirrored);
+        device->setColorWrite(false);
+        for (const MirrorSurface& mirror : moverMirrors) {
+            if (!(view.zoneMask & (1ull << (mirror.zone & 63)))) {
+                continue;
+            }
+            device->setCulling(!(mirror.polyFlags & PF_TwoSided));
+            device->draw(mirror.vertices, Primitive::Triangles);
+        }
+        device->setColorWrite(true);
     }
 
     void SceneRenderer::collectVolumetrics(const View& view)
@@ -2358,7 +2535,7 @@ namespace rune {
         currentDistance = (actor::Location(actor) - view.location).size();
     }
 
-    void SceneRenderer::queueTranslucent(uint32_t flags, uint32_t texture, const GroupExtra& extra, const std::vector<GLVertex>& vertices)
+    void SceneRenderer::queueTranslucent(uint32_t flags, uint32_t texture, const GroupExtra& extra, const std::vector<GLVertex>& vertices, float softness)
     {
         if (translucentCount == translucentItems.size()) {
             translucentItems.emplace_back();
@@ -2368,6 +2545,7 @@ namespace rune {
         item.distance = currentDistance;
         item.flags = flags;
         item.texture = texture;
+        item.softness = softness;
         item.extra = extra;
         item.vertices.assign(vertices.begin(), vertices.end());
     }
@@ -2387,8 +2565,28 @@ namespace rune {
             }
             return first.distance > second.distance;
         });
+        std::vector<TranslucentSurface>& surfaces = scratchTranslucentSurfaces;
+        size_t nextSurface = 0;
+        uint32_t uploadedLights = ~0u;
+        auto drawSurfacesBefore = [&](int32_t limit) {
+            bool drew = false;
+            while (nextSurface < surfaces.size() && surfaces[nextSurface].order <= limit) {
+                const TranslucentSurface& surface = surfaces[nextSurface++];
+                drawBatch(*surface.batch, view, &surface.first, &surface.count, 1, surface.node, uploadedLights);
+                device->setPan(0, 0);
+                device->setScale(1, 1);
+                drew = true;
+            }
+            if (drew) {
+                device->setOcclusionSource(OcclusionSource::Mesh);
+            }
+        };
         for (size_t index : order) {
             TranslucentItem& item = translucentItems[index];
+            drawSurfacesBefore(item.order - 1);
+            if (softDepth && item.softness > 0) {
+                device->setSoft(item.softness, (item.flags & PF_Modulated) && !(item.flags & PF_Translucent) ? 0.5f : 0.0f);
+            }
             if (item.flags & PF_AlphaBlend) {
                 std::vector<std::pair<float, size_t>>& faces = scratchAlphaOrder;
                 faces.clear();
@@ -2412,7 +2610,13 @@ namespace rune {
                 item.vertices.swap(sorted);
             }
             drawGroup(item.flags, item.texture, item.extra, item.vertices);
+            device->setSoft(0, 0);
+            if (item.extra.lightMask) {
+                uploadedLights = ~0u;
+            }
         }
+        drawSurfacesBefore(std::numeric_limits<int32_t>::max());
+        surfaces.clear();
         translucentCount = 0;
         device->setBlend(BlendMode::Opaque);
     }
@@ -2449,7 +2653,7 @@ namespace rune {
             device->draw(lines, Primitive::Lines);
             return;
         }
-        if (!extra.lightmap) {
+        if (!extra.lightmap || renderMode == RenderMode::Unlit) {
             applyBlend(flags, 0);
             bool alphaBlend = (flags & PF_AlphaBlend) && !(flags & (PF_Translucent | PF_Modulated));
             if (alphaBlend) {
@@ -2457,7 +2661,7 @@ namespace rune {
                 device->setDepthWrite(false);
             }
             device->setCulling(false);
-            device->bindTexture(texture);
+            device->bindTexture(renderMode == RenderMode::LightingOnly ? device->whiteTexture() : texture);
             device->draw(vertices, Primitive::Triangles);
             if (alphaBlend) {
                 device->setDepthWrite(true);
@@ -2476,7 +2680,7 @@ namespace rune {
             device->setDynamicLights(batchLights);
         }
         device->bindLightmap(extra.lightmap);
-        device->bindTexture(texture);
+        device->bindTexture(renderMode == RenderMode::LightingOnly ? device->whiteTexture() : texture);
         if ((flags & PF_Translucent) && !device->lightsTranslucencyInOnePass()) {
             applyBlend(flags, 0);
             if (extra.cull) {
@@ -2941,6 +3145,9 @@ namespace rune {
                     environmentCoords(meshWorld[index] - view.location, meshNormals[index], vertex.u, vertex.v);
                 }
                 Vector color = unlit ? unlitColor : lit[index];
+                if (flags & PF_Modulated) {
+                    color = { 1, 1, 1 };
+                }
                 vertex.r = std::min(color.x, 1.0f);
                 vertex.g = std::min(color.y, 1.0f);
                 vertex.b = std::min(color.z, 1.0f);
@@ -3063,9 +3270,10 @@ namespace rune {
             vertices.push_back(vertex);
         }
         if (isTranslucentFlags(flags) || (flags & PF_AlphaBlend)) {
-            queueTranslucent(flags & (PF_Translucent | PF_Modulated | PF_Masked | PF_AlphaBlend), info->id, {}, vertices);
+            queueTranslucent(flags & (PF_Translucent | PF_Modulated | PF_Masked | PF_AlphaBlend), info->id, {}, vertices, std::min(halfWidth, halfHeight) * 0.5f);
             return;
         }
+        device->setOcclusionSource(OcclusionSource::None);
         applyBlend(flags, 0);
         device->setCulling(false);
         device->bindTexture(info->id);
@@ -3093,6 +3301,7 @@ namespace rune {
         float glow = actor::ScaleGlow(actor);
         Vector systemLocation = actor::Location(actor);
         std::map<std::pair<uint32_t, uint32_t>, std::vector<GLVertex>> groups;
+        std::map<std::pair<uint32_t, uint32_t>, float> softness;
         const Particle* list = particles::particlesOf(actor);
         for (int32_t i = 0; i < static_cast<int32_t>(count); i++) {
             const Particle& particle = list[i];
@@ -3168,6 +3377,9 @@ namespace rune {
                 corners[2] = location + halfWidth - halfHeight;
                 corners[3] = location - halfWidth - halfHeight;
             }
+            float extent = std::min((corners[1] - corners[0]).size(), (corners[3] - corners[0]).size()) * 0.25f;
+            auto soft = softness.try_emplace({ info->id, flags }, extent).first;
+            soft->second = std::min(soft->second, extent);
             std::vector<GLVertex>& out = groups[{ info->id, flags }];
             const int order[6] = { 0, 1, 2, 0, 2, 3 };
             for (int index : order) {
@@ -3187,7 +3399,7 @@ namespace rune {
         }
         for (const auto& [key, vertices] : groups) {
             if (key.second & (PF_Translucent | PF_Modulated | PF_AlphaBlend)) {
-                queueTranslucent(key.second, key.first, {}, vertices);
+                queueTranslucent(key.second, key.first, {}, vertices, softness[key]);
                 continue;
             }
             applyBlend(key.second, 0);
@@ -4053,9 +4265,13 @@ namespace rune {
             }
             candidates.push_back(actor);
         }
+#ifndef __EMSCRIPTEN__
         if (occlude) {
             cullOccluded(candidates, view);
         }
+#else
+        static_cast<void>(occlude);
+#endif
         std::vector<UObject*>& decals = scratchDecals;
         decals.clear();
         std::vector<UObject*>& sighted = scratchSighted;
@@ -4084,10 +4300,12 @@ namespace rune {
             setActorOrder(actor, view);
             drawActor(actor, view);
         }
+        device->setOcclusionSource(OcclusionSource::World);
         flushBatches(brushBatches);
         for (UObject* actor : decals) {
             drawDecal(actor, view);
         }
+        device->setOcclusionSource(OcclusionSource::Mesh);
         flushMeshBatches();
         for (UObject* actor : sighted) {
             checkSightTrigger(actor, view.location, view.axes.xAxis);
@@ -4104,7 +4322,7 @@ namespace rune {
     void SceneRenderer::drawScene(ULevel* level, const std::vector<UObject*>& actors, const Vector& location, const Rotator& rotation, float fov, UObject* viewActor)
     {
         device->flushCanvas();
-        device->beginScene(frameWidth, frameHeight, options.multisample);
+        device->beginScene(frameWidth, frameHeight, options.multisample, renderMode == RenderMode::Textured ? options.ambientOcclusion : OcclusionQuality::Off, options.softParticles && renderMode == RenderMode::Textured);
         drawSceneRect(level, actors, location, rotation, fov, viewActor, 0, 0, frameWidth, frameHeight, false);
         device->endScene(frameWidth, frameHeight, options.fxaa);
         device->useShader();
@@ -4145,7 +4363,8 @@ namespace rune {
         viewportWidth = width;
         viewportHeight = height;
         View view = makeView(location, rotation, fov, sceneNearPlane);
-        view.zoneMask = visibleZones(pointZone(location));
+        bool wireframe = renderMode == RenderMode::Wireframe;
+        view.zoneMask = wireframe ? ~0ull : visibleZones(pointZone(location));
         UObject* viewer = World::current ? World::current->player() : nullptr;
         Vector clipColor;
         float clipDistance = 0;
@@ -4158,21 +4377,32 @@ namespace rune {
             }
         }
         view.fog = true;
-        occludeView(view, nullptr);
-        if (levelData.hasBackdrop) {
+        collectMoverMirrors(actors);
+        if (!wireframe) {
+            occludeView(view, nullptr);
+        }
+        if (levelData.hasBackdrop && !wireframe) {
             drawSky(view, actors, viewActor);
             device->setDepthWrite(true);
             device->clear(false, true, 1.0f);
         }
-        if (!levelData.mirrors.empty()) {
+        if ((!levelData.mirrors.empty() || !moverMirrors.empty()) && !wireframe) {
             drawMirrors(view, actors);
             device->setDepthWrite(true);
             device->clear(false, true, 1.0f);
         }
         collectVolumetrics(view);
-        drawFrameContent(view, actors, viewActor, fullFrame);
-        if (device->drawsCoronas()) {
-            drawCoronas(view, x, y, width, height);
+        if (wireframe) {
+            drawWireframe(view, actors, viewActor);
+        } else {
+            device->beginOcclusion();
+            drawFrameContent(view, actors, viewActor, fullFrame);
+            if (device->drawsCoronas()) {
+                drawCoronas(view, x, y, width, height);
+            }
+        }
+        if (renderMode == RenderMode::ZonePortal) {
+            drawPortals(view);
         }
         device->setCulling(false);
         device->setDepthTest(false);
@@ -4226,5 +4456,64 @@ namespace rune {
         }
         device->setViewport(0, 0, frameWidth, frameHeight);
         viewAspect = static_cast<float>(frameWidth) / static_cast<float>(frameHeight);
+    }
+
+    uint32_t SceneRenderer::flatVao()
+    {
+        size_t index = renderMode == RenderMode::ZonePortal ? 0 : 1;
+        if (levelData.flatVaos[index] || levelData.vertices.empty()) {
+            return levelData.flatVaos[index];
+        }
+        std::vector<GLVertex> vertices = levelData.vertices;
+        for (const Batch& batch : levelData.batches) {
+            Vector textureColor { 0.5f, 0.5f, 0.5f };
+            if (batch.texture && batch.texture->data) {
+                Color mip = bitmap::MipZero(batch.texture);
+                if (mip.r || mip.g || mip.b) {
+                    textureColor = Vector { static_cast<float>(mip.r), static_cast<float>(mip.g), static_cast<float>(mip.b) } / 255.0f;
+                }
+            }
+            for (const auto& [first, count, node] : batch.nodePolys) {
+                Vector color = index == 0 ? zoneColor(batch.zone, node, textureColor) : bspCutColor(node);
+                for (int32_t i = first; i < first + count; i++) {
+                    vertices[static_cast<size_t>(i)].r = color.x;
+                    vertices[static_cast<size_t>(i)].g = color.y;
+                    vertices[static_cast<size_t>(i)].b = color.z;
+                }
+            }
+        }
+        levelData.flatVaos[index] = device->createStatic(vertices);
+        return levelData.flatVaos[index];
+    }
+
+    void SceneRenderer::drawWireframe(const View& view, const std::vector<UObject*>& actors, UObject* viewActor)
+    {
+        device->useShader();
+        applyClip(view);
+        applyView(view);
+        device->setScale(1, 1);
+        device->setTint(0.6f, 0.6f, 0.6f, 1);
+        device->setBlend(BlendMode::Opaque);
+        device->setFlags(0);
+        device->setDepthTest(false);
+        device->draw(levelData.wireVertices, Primitive::Lines);
+        device->setTint(1, 1, 1, 1);
+        device->setWireframe(true);
+        drawActors(actors, view, viewActor, false);
+        flushTranslucent(view);
+        device->setWireframe(false);
+    }
+
+    void SceneRenderer::drawPortals(const View& view)
+    {
+        applyView(view);
+        device->setScale(1, 1);
+        device->setTint(1.0f, 0.25f, 0.9f, 0.45f);
+        device->setBlend(BlendMode::Alpha);
+        device->setFlags(0);
+        device->setCulling(false);
+        device->draw(levelData.portalVertices, Primitive::Triangles);
+        device->setTint(1, 1, 1, 1);
+        device->setBlend(BlendMode::Opaque);
     }
 }

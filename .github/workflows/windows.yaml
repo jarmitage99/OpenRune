@@ -44,16 +44,15 @@ jobs:
 
       - name: Package
         run: |
-          mkdir -p dist/System
+          mkdir -p dist
           cp build-mingw/bin/rune.exe build-mingw/bin/runeed.exe build-mingw/bin/ucc.exe dist/
-          cp build-mingw/bin/System/RuneExtra.u dist/System/
           ls -lh dist/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: rune-windows-mingw
-          path: dist/
+          path: dist/*
           if-no-files-found: error
 
       - name: Upload unit tests

@@ -1,5 +1,6 @@
 #include "core/vm.h"
 
+#include "core/config.h"
 #include "core/objects.h"
 
 #include <algorithm>
@@ -17,6 +18,8 @@ namespace rune {
             std::vector<NativeFunction> byIndex = std::vector<NativeFunction>(4096, nullptr);
             std::vector<UFunction*> indexFunctions = std::vector<UFunction*>(4096, nullptr);
             std::unordered_map<std::string, NativeFunction> byName;
+            std::unordered_map<std::string, NativeFunction> overrides;
+            std::unordered_map<std::string, NativeFunction> inheritedOverrides;
             std::set<std::string> warned;
             UFunction* current = nullptr;
             Frame* frame = nullptr;
@@ -405,6 +408,10 @@ namespace rune {
             UObject* created = nullptr;
             if (newClass) {
                 created = objects::newObject(newClass, outerObject ? outerObject : objects::packageObject(Name("Transient")), objectName, static_cast<uint32_t>(objectFlags) & 0x704005u);
+                objects::trackScriptObject(created);
+                if ((newClass->classFlags & CLASS_PerObjectConfig) && !objectName.none()) {
+                    config::applyObjectConfig(created);
+                }
             }
             vm::ret<UObject*>(result, created);
             return;
@@ -691,13 +698,13 @@ namespace rune {
         case 0x43: {
             float value = 0;
             step(object, &value);
-            vm::ret<uint8_t>(result, static_cast<uint8_t>(static_cast<int32_t>(value)));
+            vm::ret<uint8_t>(result, static_cast<uint8_t>(floatToInt(value)));
             return;
         }
         case 0x44: {
             float value = 0;
             step(object, &value);
-            vm::ret<int32_t>(result, static_cast<int32_t>(value));
+            vm::ret<int32_t>(result, floatToInt(value));
             return;
         }
         case 0x45: {
@@ -873,6 +880,36 @@ namespace rune {
             natives().byName[lowerKey(className) + "." + lowerKey(functionName)] = function;
         }
 
+        void registerOverride(std::string_view className, std::string_view functionName, NativeFunction function)
+        {
+            natives().overrides[lowerKey(className) + "." + lowerKey(functionName)] = function;
+        }
+
+        void registerInheritedOverride(std::string_view className, std::string_view functionName, NativeFunction function)
+        {
+            natives().inheritedOverrides[lowerKey(className) + "." + lowerKey(functionName)] = function;
+        }
+
+        NativeFunction findOverride(const UClass* cls, Name functionName)
+        {
+            NativeRegistry& registry = natives();
+            if (registry.overrides.empty() && registry.inheritedOverrides.empty()) {
+                return nullptr;
+            }
+            std::string suffix = "." + lowerKey(functionName.str());
+            auto it = registry.overrides.find(lowerKey(cls->name.str()) + suffix);
+            if (it != registry.overrides.end()) {
+                return it->second;
+            }
+            for (const UClass* ancestor = cls; ancestor; ancestor = ancestor->superClass()) {
+                auto inherited = registry.inheritedOverrides.find(lowerKey(ancestor->name.str()) + suffix);
+                if (inherited != registry.inheritedOverrides.end()) {
+                    return inherited->second;
+                }
+            }
+            return nullptr;
+        }
+
         NativeFunction bindNative(UFunction* function)
         {
             NativeRegistry& registry = natives();
@@ -932,11 +969,6 @@ namespace rune {
                 text += std::string(" (") + (state ? "State " : "Function ") + frame.node->pathName() + ":" + offset + ")";
             }
             criticalHandler()(text + " " + message);
-        }
-
-        void fatal(const std::string& message)
-        {
-            criticalHandler()(message);
         }
 
         void resetRunaway()
@@ -1059,7 +1091,12 @@ namespace rune {
                 }
                 registry.depth++;
                 try {
-                    execute(frame);
+                    if (function->scriptOverride) {
+                        frame.code = function->stub.data();
+                        callNative(frame, context, function, function->scriptOverride, function->returnParm ? locals.get() + function->returnParm->offset : nullptr);
+                    } else {
+                        execute(frame);
+                    }
                 } catch (...) {
                     registry.depth--;
                     if (singular) {
@@ -1179,17 +1216,13 @@ namespace rune {
         bool gotoState(UObject* object, Name newStateName, Name label)
         {
             StateFrame& frame = stateFrame(object);
+            static const Name nameAuto("Auto");
+            static const Name nameEndState("EndState");
+            static const Name nameBeginState("BeginState");
+            static const Name nameBegin("Begin");
             UState* newState = nullptr;
-            if (newStateName == Name("Auto")) {
-                for (UClass* cls = object->cls; cls && !newState; cls = cls->superClass()) {
-                    for (UField* child = cls->children; child; child = child->next) {
-                        UState* state = cast<UState>(child);
-                        if (state && !cast<UFunction>(child) && (state->stateFlags & STATE_Auto)) {
-                            newState = object->cls->findState(state->name);
-                            break;
-                        }
-                    }
-                }
+            if (newStateName == nameAuto) {
+                newState = object->cls->autoState;
             } else if (!newStateName.none()) {
                 newState = object->cls->findState(newStateName);
             }
@@ -1198,7 +1231,7 @@ namespace rune {
             if (oldState && oldState != newState && !frame.inEndState) {
                 frame.stateChanged = false;
                 frame.inEndState = true;
-                event(object, Name("EndState"));
+                event(object, nameEndState);
                 frame.inEndState = false;
                 if (frame.stateChanged) {
                     return false;
@@ -1210,7 +1243,7 @@ namespace rune {
             frame.probeMask = newState ? (newState->probeMask | object->cls->probeMask) & newState->ignoreMask : object->cls->probeMask & object->cls->ignoreMask;
             if (newState && newState != oldState) {
                 frame.stateChanged = false;
-                event(object, Name("BeginState"));
+                event(object, nameBeginState);
                 if (frame.stateChanged) {
                     return false;
                 }
@@ -1219,7 +1252,7 @@ namespace rune {
                 return false;
             }
             frame.stateChanged = true;
-            gotoLabel(object, label.none() ? Name("Begin") : label);
+            gotoLabel(object, label.none() ? nameBegin : label);
             return true;
         }
 
@@ -1548,7 +1581,12 @@ namespace rune {
             }
             registry.depth++;
             try {
-                execute(frame);
+                if (function->scriptOverride) {
+                    frame.code = function->stub.data();
+                    callNative(frame, object, function, function->scriptOverride, returnValue());
+                } else {
+                    execute(frame);
+                }
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "script error in %s: %s\n", function->pathName().c_str(), error.what());
             }
@@ -1556,6 +1594,17 @@ namespace rune {
             if (singular) {
                 object->singular = false;
             }
+        }
+
+        void Call::runScript()
+        {
+            if (!function) {
+                return;
+            }
+            NativeFunction hook = function->scriptOverride;
+            function->scriptOverride = nullptr;
+            run();
+            function->scriptOverride = hook;
         }
 
         bool event(UObject* object, Name eventName)

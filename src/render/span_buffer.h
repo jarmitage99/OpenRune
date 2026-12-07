@@ -30,9 +30,22 @@ namespace rune {
             int32_t x1 = 0;
         };
 
+        struct Edge {
+            float low = 0;
+            float high = 0;
+            float x = 0;
+            float y = 0;
+            float dx = 0;
+            float dy = 0;
+            float slope = 0;
+            float minX = 0;
+            float maxX = 0;
+        };
+
         void cover(int32_t y, int32_t x0, int32_t x1);
 
         std::vector<std::vector<Interval>> rows;
+        mutable std::vector<Edge> edges;
         int32_t columns = 0;
         int32_t openRows = 0;
     };

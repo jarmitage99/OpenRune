@@ -2,7 +2,6 @@
 
 #include "compiler/assets.h"
 #include "compiler/exec_parse.h"
-
 #include "compiler/script_parser.h"
 #include "core/objects.h"
 #include "engine/package.h"
@@ -213,6 +212,15 @@ namespace rune::compiler {
             return nullptr;
         };
         UClass* result = inPackage(className);
+        bool updateNative = result && (result->flags & RF_Native);
+        if (result && result->defaultObject) {
+            result->defaultObject->destroyed = true;
+            result->defaultObject = nullptr;
+            result->linked = false;
+            result->properties.clear();
+            result->size = 0;
+            result->alignment = 1;
+        }
         if (!result) {
             Name classObjectName = iequals(className, expected) ? fileName : Name(className);
             result = detail::createField(new UClass(), impl->package, classObjectName, nullptr, RF_Public | RF_Standalone);
@@ -221,16 +229,18 @@ namespace rune::compiler {
         if (std::find(impl->nativeClasses.begin(), impl->nativeClasses.end(), result->name) != impl->nativeClasses.end()) {
             result->flags |= RF_Native;
         }
-        UClass* base = inPackage(baseClassName);
-        if (!base) {
-            base = lookup.findClass(baseClassName);
+        if (!updateNative) {
+            UClass* base = inPackage(baseClassName);
+            if (!base) {
+                base = lookup.findClass(baseClassName);
+            }
+            if (!base && !baseClassName.empty()) {
+                base = detail::createField(new UClass(), impl->package, Name(baseClassName), nullptr, RF_Public | RF_Standalone);
+                base->superField = result;
+                lookup.add(base);
+            }
+            result->superField = base;
         }
-        if (!base && !baseClassName.empty()) {
-            base = detail::createField(new UClass(), impl->package, Name(baseClassName), nullptr, RF_Public | RF_Standalone);
-            base->superField = result;
-            lookup.add(base);
-        }
-        result->superField = base;
         UTextBuffer* buffer = detail::createField(new UTextBuffer(), result, Name("ScriptText"), "TextBuffer", RF_NotForClient | RF_NotForServer);
         buffer->text = scriptText;
         result->scriptText = buffer;
@@ -252,16 +262,21 @@ namespace rune::compiler {
                 }
             }
         }
+        std::stable_sort(allClasses.begin(), allClasses.end(), [](const UClass* a, const UClass* b) {
+            uint64_t orderA = a->linker ? a->linker->loadOrder : UINT64_MAX;
+            uint64_t orderB = b->linker ? b->linker->loadOrder : UINT64_MAX;
+            if (orderA != orderB) {
+                return orderA < orderB;
+            }
+            return a->linker ? a->exportRef < b->exportRef : a->handle < b->handle;
+        });
         std::unordered_map<UClass*, std::vector<UClass*>> subclasses;
         for (UClass* cls : allClasses) {
             subclasses[cls->superClass()].push_back(cls);
         }
         detail::ScriptCompiler compiler(context);
         std::function<bool(UClass*)> parse = [&](UClass* cls) {
-            if (!cls->scriptText) {
-                return true;
-            }
-            if (!(cls->classFlags & CLASS_Parsed)) {
+            if (cls->scriptText && !(cls->classFlags & CLASS_Parsed)) {
                 if (!compiler.compileScript(cls, 0)) {
                     return false;
                 }

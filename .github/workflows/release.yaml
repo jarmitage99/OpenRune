@@ -8,9 +8,15 @@ jobs:
     uses: ./.github/workflows/linux.yaml
   windows:
     uses: ./.github/workflows/windows.yaml
+  appimage:
+    uses: ./.github/workflows/appimage.yaml
+  flatpak:
+    uses: ./.github/workflows/flatpak.yaml
+  freebsd:
+    uses: ./.github/workflows/freebsd.yaml
 
   release:
-    needs: [linux, windows]
+    needs: [linux, windows, appimage, flatpak, freebsd]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -22,10 +28,13 @@ jobs:
         run: |
           tag="${GITHUB_REF_NAME}"
 
-          chmod +x rune-linux-ubuntu/* rune-linux-fedora/*
+          chmod +x rune-linux-ubuntu/* rune-linux-fedora/* rune-freebsd-x86_64/*
           tar -czf "rune-linux-ubuntu-${tag}.tar.gz" -C rune-linux-ubuntu .
           tar -czf "rune-linux-fedora-${tag}.tar.gz" -C rune-linux-fedora .
+          tar -czf "rune-freebsd-x86_64-${tag}.tar.gz" -C rune-freebsd-x86_64 .
           (cd rune-windows-mingw && zip -r "../rune-windows-${tag}.zip" .)
+          mv rune-appimage-x86_64/*.AppImage "rune-${tag}-x86_64.AppImage"
+          mv rune-flatpak-x86_64/*.flatpak "rune-${tag}.flatpak"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -34,4 +43,7 @@ jobs:
           files: |
             rune-linux-ubuntu-*.tar.gz
             rune-linux-fedora-*.tar.gz
+            rune-freebsd-x86_64-*.tar.gz
             rune-windows-*.zip
+            rune-*-x86_64.AppImage
+            rune-*.flatpak

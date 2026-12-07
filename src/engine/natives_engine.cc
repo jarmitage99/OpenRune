@@ -8,6 +8,7 @@
 #include "engine/console.h"
 #include "engine/mesh.h"
 #include "engine/resources.h"
+#include "engine/video_options.h"
 #include "engine/world.h"
 
 #include <algorithm>
@@ -24,6 +25,7 @@ namespace rune {
     void registerIpDrvNatives();
     void registerUWebNatives();
     void registerScriptedTextureNatives();
+    void registerHudHooks();
     int32_t clientHearSound(UObject* hearer, UObject* source, int32_t id, UObject* sound, const Vector& location, const Vector& parameters);
     Vector transformPointBy(const Vector& point, const Coords& coords);
     Coords coordsTranspose(const Coords& coords);
@@ -1218,6 +1220,8 @@ namespace rune {
             registerIpDrvNatives();
             registerUWebNatives();
             registerScriptedTextureNatives();
+            registerVideoOptionsHooks();
+            registerHudHooks();
         }
     }
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine/video_options.h"
 #include "render/renderer.h"
 
 #include <SDL.h>
@@ -9,14 +10,6 @@
 
 namespace rune {
     class SoftRenderDevice;
-
-    enum class WindowMode {
-        Windowed,
-        Borderless,
-        Fullscreen,
-    };
-
-    const char* windowModeName(WindowMode mode);
 
     class Video {
     public:
@@ -32,8 +25,8 @@ namespace rune {
         SDL_Window* window() const;
         Renderer& renderer() const;
         RendererKind device() const;
-        WindowMode windowMode() const;
-        bool setWindowMode(WindowMode mode, int width, int height);
+        DisplayMode windowMode() const;
+        bool setWindowMode(DisplayMode mode, int width, int height);
         void drawableSize(int& width, int& height) const;
         bool setSwapInterval(int interval);
         void present();
